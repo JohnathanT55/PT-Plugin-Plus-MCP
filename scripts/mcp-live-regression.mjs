@@ -13,11 +13,20 @@
  * response bodies. It also never calls a write, sign-in, download, restore,
  * cleanup, refresh, or LLM capability.
  *
- * --skip-remote omits backup connection/listing checks. This is useful when a
- * disposable remote backup is unavailable, but is not equivalent to a full
- * read-only regression. --report=<path> writes only aggregate pass/fail/skip
+ * --skip-remote omits downloader network checks and backup remote file,
+ * cleanup, and connection checks; local inventory/history remain. This is
+ * useful when disposable remote services are unavailable, but
+ * is not equivalent to a full read-only regression. --report=<path> writes only aggregate pass/fail/skip
  * counts and case labels; no identifiers or business data are written.
  */
+
+import {
+  classifyConnectionResult,
+  classifyDownloaderStatus,
+  classifyBackupInventory,
+  classifyPageContext,
+  safeCode,
+} from "./live-regression-assertions.mjs";
 
 const DEFAULT_PORT = 19799;
 const timeoutMs = 55_000;
@@ -84,14 +93,8 @@ const headers = {
   "Content-Type": "application/json",
 };
 const results = [];
-
-function safeCode(value) {
-  if (!value || typeof value !== "object") return "unknown";
-  const code = value.error?.code ?? value.code ?? value.error;
-  return typeof code === "string"
-    ? code.slice(0, 80).replace(/[^a-zA-Z0-9_.-]/g, "_")
-    : "unknown";
-}
+let backupRemoteAttempted = 0;
+let backupRemotePassed = 0;
 
 async function http(path, body) {
   const controller = new AbortController();
@@ -136,16 +139,29 @@ function record(label, state, detail) {
   console.log(`${state.padEnd(4)} ${label}${suffix}`);
 }
 
-async function check(label, operation, { optional = false } = {}) {
+async function check(label, operation, { skipCodes = [] } = {}) {
   try {
     const value = await operation();
     record(label, "PASS");
     return value;
   } catch (error) {
     const code = error?.code ?? "runtime_error";
-    record(label, optional ? "SKIP" : "FAIL", code);
+    record(label, skipCodes.includes(code) ? "SKIP" : "FAIL", code);
     return undefined;
   }
+}
+
+async function remoteBackupQuery(label, capability, input = {}, options) {
+  if (skipRemote) {
+    record(label, "SKIP", "remote_omitted");
+    return undefined;
+  }
+  if (has(capability)) backupRemoteAttempted += 1;
+  const value = await query(label, capability, input, options);
+  const outcome = results.at(-1);
+  if (outcome?.label === label && outcome.state === "PASS")
+    backupRemotePassed += 1;
+  return value;
 }
 
 function isObject(value) {
@@ -154,13 +170,6 @@ function isObject(value) {
 function assertObject(value, label) {
   if (!isObject(value))
     throw Object.assign(new Error(label), { code: "invalid_shape" });
-}
-function assertPage(value) {
-  assertObject(value, "page_context shape");
-  if (typeof value.available !== "boolean")
-    throw Object.assign(new Error("page_context availability"), {
-      code: "invalid_shape",
-    });
 }
 function firstItem(value) {
   return isObject(value) && Array.isArray(value.items)
@@ -215,6 +224,24 @@ async function query(label, capability, input = {}, options) {
     async () => {
       const result = await call(session.sessionId, capability, input);
       assertObject(result, `${capability} result`);
+      if (options?.pageContext) {
+        const outcome = classifyPageContext(result);
+        if (outcome.state !== "pass")
+          throw Object.assign(new Error(outcome.code), { code: outcome.code });
+      }
+      if (options?.expectedStatus) {
+        const outcome = classifyConnectionResult(
+          result,
+          options.expectedStatus,
+        );
+        if (outcome.state !== "pass")
+          throw Object.assign(new Error(outcome.code), { code: outcome.code });
+      }
+      if (options?.statusShape) {
+        const outcome = classifyDownloaderStatus(result);
+        if (outcome.state !== "pass")
+          throw Object.assign(new Error(outcome.code), { code: outcome.code });
+      }
       return result;
     },
     options,
@@ -228,7 +255,7 @@ for (const page of pages)
     `page_context:${page}`,
     "ptpp.page_context",
     { page, maxItems: 5 },
-    { optional: true },
+    { pageContext: true, skipCodes: ["page_not_open"] },
   );
 
 const sites = await query("sites_list", "ptpp.sites.list", {
@@ -256,105 +283,116 @@ const downloaders = await query("downloaders_list", "ptpp.downloaders.list", {
   offset: 0,
   limit: 100,
 });
-const firstDownloaderId = firstId(downloaders, ["id", "downloaderId"]);
-if (firstDownloaderId) {
-  await query(
-    "downloader_status",
-    "ptpp.downloaders.status",
-    { downloaderId: firstDownloaderId },
-    { optional: true },
-  );
-  await query(
-    "downloader_config_form",
-    "ptpp.downloader_configs.form",
-    {},
-    { optional: true },
-  );
-  if (has("ptpp.downloader_configs.test"))
+const downloaderIds = isObject(downloaders) && Array.isArray(downloaders.items)
+  ? downloaders.items
+      .map((item) => (isObject(item) && typeof item.id === "string" ? item.id : undefined))
+      .filter(Boolean)
+  : [];
+for (const [index, downloaderId] of downloaderIds.entries()) {
+  const suffix = `:${index}`;
+  if (skipRemote) {
+    record(`downloader_status${suffix}`, "SKIP", "remote_omitted");
+    record(`downloader_connection_test${suffix}`, "SKIP", "remote_omitted");
+  } else {
     await query(
-      "downloader_connection_test",
-      "ptpp.downloader_configs.test",
-      { downloaderId: firstDownloaderId },
-      { optional: true },
+      `downloader_status${suffix}`,
+      "ptpp.downloaders.status",
+      { downloaderId },
+      { statusShape: true },
     );
+    if (has("ptpp.downloader_configs.test"))
+      await query(
+        `downloader_connection_test${suffix}`,
+        "ptpp.downloader_configs.test",
+        { downloaderId },
+        { expectedStatus: "ok" },
+      );
+    else record(`downloader_connection_test${suffix}`, "SKIP", "capability_unregistered");
+  }
+  await query(
+    `downloader_config_form${suffix}`,
+    "ptpp.downloader_configs.form",
+    { downloaderId },
+    {},
+  );
 }
 
 await query(
   "collections_list",
   "ptpp.collections.list",
   { offset: 0, limit: 25 },
-  { optional: true },
+  {},
 );
 await query(
   "download_history_list",
   "ptpp.download_history.list",
   { offset: 0, limit: 25 },
-  { optional: true },
+  {},
 );
-await query(
-  "reseed_list",
-  "ptpp.reseed.list",
-  { offset: 0, limit: 25 },
-  { optional: true },
-);
+await query("reseed_list", "ptpp.reseed.list", { offset: 0, limit: 25 }, {});
 await query(
   "snapshots_list",
   "ptpp.snapshots.list",
   { offset: 0, limit: 25 },
-  { optional: true },
+  {},
 );
 await query(
   "operations_list",
   "ptpp.operations.list",
   { offset: 0, limit: 25 },
-  { optional: true },
+  {},
 );
 await query(
   "operations_pending",
   "ptpp.operations.pending",
   { offset: 0, limit: 25 },
-  { optional: true },
+  {},
 );
-await query("browser_tabs", "ptpp.browser.tabs", {}, { optional: true });
+await query("browser_tabs", "ptpp.browser.tabs", {});
 
-const backupServers = await query(
-  "backups_list",
-  "ptpp.backups.list",
-  { offset: 0, limit: 100 },
-  { optional: skipRemote },
-);
+let backupServers;
+backupServers = await query("backups_list", "ptpp.backups.list", {
+  offset: 0,
+  limit: 100,
+});
 const backupServerId = firstId(backupServers, ["id", "backupServerId"]);
-if (backupServerId && !skipRemote) {
+if (backupServers) {
+  const inventory = classifyBackupInventory(backupServers);
+  if (inventory.state === "fail")
+    record("backups_inventory_shape", "FAIL", inventory.code);
+}
+if (backupServerId) {
   await query("backup_history", "ptpp.backups.history", {
     backupServerId,
     offset: 0,
     limit: 25,
   });
-  await query("backup_files", "ptpp.backups.files", {
+  await remoteBackupQuery("backup_files", "ptpp.backups.files", {
     backupServerId,
     offset: 0,
     limit: 25,
   });
-  await query("backup_cleanup_preview", "ptpp.backups.cleanup_preview", {
+  await remoteBackupQuery("backup_cleanup_preview", "ptpp.backups.cleanup_preview", {
     backupServerId,
   });
-  await query(
+  await remoteBackupQuery(
     "backup_connection_test",
     "ptpp.backup_servers.test",
     { backupServerId },
-    { optional: true },
+    { expectedStatus: "executed" },
+  );
+} else if (!skipRemote) {
+  record(
+    "backup_remote_checks",
+    backupServers ? "SKIP" : "FAIL",
+    backupServers ? "no_configured_backup" : "backup_inventory_unavailable",
   );
 }
 
 for (const group of settingsGroups)
-  await query(
-    `settings_form:${group}`,
-    "ptpp.settings.form",
-    { group },
-    { optional: true },
-  );
+  await query(`settings_form:${group}`, "ptpp.settings.form", { group }, {});
 await query("search_plans", "ptpp.search.plans", {});
-await query("settings_get", "ptpp.settings.get", {}, { optional: true });
+await query("settings_get", "ptpp.settings.get", {});
 
 const summary = {
   protocol: health.body.protocol,
@@ -363,7 +401,10 @@ const summary = {
   pass: results.filter((item) => item.state === "PASS").length,
   fail: results.filter((item) => item.state === "FAIL").length,
   skip: results.filter((item) => item.state === "SKIP").length,
-  remoteChecks: !skipRemote,
+  actualRemoteChecks: backupRemoteAttempted,
+  remoteChecksAttempted: backupRemoteAttempted,
+  remoteChecksPassed: backupRemotePassed,
+  remoteChecks: backupRemoteAttempted > 0 && backupRemotePassed === backupRemoteAttempted,
 };
 console.log(JSON.stringify(summary));
 if (reportPath) {

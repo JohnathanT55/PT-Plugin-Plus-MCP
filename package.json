@@ -5,12 +5,16 @@
   "type": "module",
   "description": "Local MCP bridge for PT-Plugin-Plus. It is independent from Codex browser plugins.",
   "license": "MIT",
-  "engines": { "node": ">=22" },
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
     "start": "node --env-file-if-exists=.env ./node_modules/tsx/dist/cli.mjs src/main.ts",
     "start:detached": "powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/start-bridge.ps1",
     "typecheck": "tsc --noEmit",
-    "test": "tsx tests/ai.ts && tsx tests/bridge.ts && tsx tests/mcp.ts"
+    "test": "tsx tests/ai.ts && tsx tests/bridge.ts && tsx tests/mcp.ts && node tests/live-regression.mjs && node tests/live-regression-runner.mjs",
+    "test:live-regression": "node tests/live-regression.mjs",
+    "test:live-regression-runner": "node tests/live-regression-runner.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
