@@ -181,6 +181,82 @@ globalThis.fetch = async (_input, init) => { inventoryMessages = JSON.parse(Stri
 await requestAiAssistant({ mode: "assist", prompt: "核对工具" }, { endpoint: "https://example.test/v1", model: "model", apiKey: "secret", timeoutMs: 1000 }, pageTools);
 assert(inventoryMessages.some((item) => item.role === "system" && item.content.includes('"registeredOnly":["ptpp.operations.list"]')));
 
+const s4Descriptor = (id: string, confirmation: "none" | "required" = "none", inputSchema: Record<string, unknown> = { type: "object", properties: {} }) => ({
+  ...settingsDescriptor, id, confirmation, inputSchema,
+});
+const s4Descriptors = [
+  s4Descriptor("ptpp.search.start", "none", { type: "object", properties: { keyword: { type: "string" }, candidateRef: { type: "string" } }, required: ["keyword"] }),
+  s4Descriptor("ptpp.search.status"), s4Descriptor("ptpp.search.results"), s4Descriptor("ptpp.search.present"),
+  s4Descriptor("ptpp.search.pause"), s4Descriptor("ptpp.search.resume"), s4Descriptor("ptpp.search.cancel"), s4Descriptor("ptpp.search.retry"),
+  s4Descriptor("ptpp.downloads.prepare", "none", { type: "object", properties: { jobId: { type: "string" }, resultRefs: { type: "array" } }, required: ["jobId", "resultRefs"] }),
+  s4Descriptor("ptpp.downloads.submit", "required"),
+  s4Descriptor("ptpp.movies.search", "none", { type: "object", properties: { query: { type: "string" } } }),
+  s4Descriptor("ptpp.movies.get", "none", { type: "object", properties: { candidateRef: { type: "string" } } }),
+  s4Descriptor("ptpp.movies.recommendations", "none", { type: "object", properties: { category: { type: "string" }, limit: { type: "integer" }, refresh: { type: "boolean" } } }),
+];
+const s4Calls: any[] = [];
+const s4Bridge = {
+  listSessions: () => [{ sessionId: "s4-session", extensionId: "extension", extensionVersion: "2.1.0", browser: "chrome", openedAt: Date.now(), expiresAt: Date.now() + 60_000, capabilities: s4Descriptors }],
+  enqueueToolRequest: async (_sessionId: string, operation: any) => {
+    s4Calls.push(operation);
+    if (operation.capability === "ptpp.search.start") return { requestId: "start1234", ok: true, result: { jobId: "opaque-job-A", status: "running", resultCount: 0 } };
+    if (operation.capability === "ptpp.search.status") return { requestId: "status1234", ok: true, result: { jobId: "opaque-job-A", status: "completed", resultCount: 2, paused: false } };
+    if (operation.capability === "ptpp.search.results") return { requestId: "results1234", ok: true, result: { jobId: "opaque-job-A", total: 2, items: [
+      { resultRef: "opaque-result-A", site: "site-a", title: "First result", size: 1024 },
+      { resultRef: "opaque-result-B", site: "site-a", title: "Second result", size: 2048 },
+    ] } };
+    if (operation.capability === "ptpp.search.present") return { requestId: "present1234", ok: true, result: { status: "opened", presentationId: "one-shot-presentation" } };
+    if (operation.capability === "ptpp.downloads.prepare") return { requestId: "prepare1234", ok: true, result: { status: "ready", plan: { count: 1, bytes: 1024 } } };
+    return { requestId: "other1234", ok: true, result: { items: [] } };
+  },
+};
+const s4ConversationId = "b2430e56-dad7-4706-abcc-8e98e3579333";
+const searchTools = await createAssistantTools(s4Bridge, { mode: "assist", conversationId: s4ConversationId, prompt: "请搜索 K-On" }, "s4-session");
+assert(searchTools);
+assert(searchTools.tools.some((item) => item.function.name === "ptpp__search__start"));
+assert(searchTools.tools.some((item) => item.function.name === "ptpp__movies__recommendations"));
+assert(!searchTools.tools.some((item) => item.function.name === "ptpp__downloads__prepare"));
+assert(!searchTools.tools.some((item) => item.function.name === "ptpp__downloads__submit"));
+let s4ProviderMessages: any[] = [];
+let s4ProviderRound = 0;
+globalThis.fetch = async (_input, init) => {
+  s4ProviderRound++;
+  const body = JSON.parse(String(init?.body));
+  s4ProviderMessages = body.messages;
+  if (s4ProviderRound === 1) return new Response(JSON.stringify({ choices: [{ finish_reason: "tool_calls", message: { content: "", tool_calls: [{ id: "s4-start", type: "function", function: { name: "ptpp__search__start", arguments: JSON.stringify({ keyword: "K-On" }) } }] } }] }));
+  return new Response(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: "我开始搜索了。" } }] }));
+};
+const s4Response = await requestAiAssistant({ mode: "assist", conversationId: s4ConversationId, prompt: "请搜索 K-On" }, { endpoint: "https://example.test/v1", model: "model", apiKey: "secret", timeoutMs: 1_000 }, searchTools);
+assert(s4Response.text.includes("搜索结果页已打开"), "AI response reports only a confirmed presentation");
+assert.deepEqual(s4Calls.map((call) => call.capability), ["ptpp.search.start", "ptpp.search.status", "ptpp.search.results", "ptpp.search.present"], "search automatically follows start → status → results → present");
+const modelVisibleS4 = JSON.stringify(s4ProviderMessages);
+assert.equal(modelVisibleS4.includes("opaque-job-A"), false, "opaque job IDs are kept in the local bridge");
+assert.equal(modelVisibleS4.includes("opaque-result-A"), false, "result references are kept in the local bridge");
+assert.equal(modelVisibleS4.includes("one-shot-presentation"), false, "presentation IDs never reach the provider");
+assert.equal(modelVisibleS4.includes(s4ConversationId), false, "conversation scope is never sent to the provider");
+
+const previewTools = await createAssistantTools(s4Bridge, { mode: "assist", conversationId: s4ConversationId, prompt: "预检第一个结果的下载目标，不要提交下载" }, "s4-session");
+assert(previewTools);
+const prepareTool = previewTools.tools.find((item) => item.function.name === "ptpp__downloads__prepare");
+assert(prepareTool, "read-only download preflight is available only when explicitly requested");
+assert.deepEqual(prepareTool.function.parameters.required, [], "local reference resolution permits a natural-language ordinal without exposing IDs to the model");
+assert.equal(previewTools.tools.some((item) => item.function.name === "ptpp__downloads__submit"), false, "the model cannot submit downloads");
+await previewTools.execute("ptpp__downloads__prepare", {});
+assert.deepEqual(s4Calls.at(-1), { capability: "ptpp.downloads.prepare", input: { jobId: "opaque-job-A", resultRefs: ["opaque-result-A"] } }, "preflight resolves the user-selected result locally and submits no download");
+
+const lifecycleQuestion = await createAssistantTools(s4Bridge, { mode: "assist", conversationId: s4ConversationId, prompt: "如何暂停当前搜索任务？" }, "s4-session");
+assert(lifecycleQuestion);
+assert.equal(lifecycleQuestion.tools.some((item) => item.function.name === "ptpp__search__pause"), false, "questions about lifecycle do not mutate search state");
+assert.equal(lifecycleQuestion.tools.some((item) => item.function.name === "ptpp__search__start"), false, "lifecycle questions cannot accidentally start another search");
+const lifecycleCommand = await createAssistantTools(s4Bridge, { mode: "assist", conversationId: s4ConversationId, prompt: "请暂停当前搜索任务" }, "s4-session");
+assert(lifecycleCommand);
+assert.deepEqual(lifecycleCommand.tools.filter((item) => item.function.name.startsWith("ptpp__search__")).map((item) => item.function.name), ["ptpp__search__status", "ptpp__search__results", "ptpp__search__pause"], "only the explicitly requested lifecycle action is exposed");
+
+const otherConversation = await createAssistantTools(s4Bridge, { mode: "assist", conversationId: "e8ce8873-303c-4ae3-bf63-98d12f94f7b4", prompt: "读取搜索状态" }, "s4-session");
+assert(otherConversation);
+await otherConversation.execute("ptpp__search__status", {});
+assert.deepEqual(s4Calls.at(-1).input, {}, "one conversation cannot inherit another conversation's latest job");
+
 globalThis.fetch = originalFetch;
 
 console.log("MCP AI protocol tests passed");

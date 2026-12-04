@@ -69,6 +69,9 @@ const aiContextSchema = z
 
 export const aiAssistRequestSchema = z.object({
   sessionId: z.string().max(100).optional(),
+  // Opaque, UI-generated scope key for short-lived assistant workflow state.
+  // It is intentionally never included in model messages.
+  conversationId: z.string().uuid().optional(),
   mode: aiAssistModeSchema,
   prompt: z.string().max(4_000).optional(),
   history: z
