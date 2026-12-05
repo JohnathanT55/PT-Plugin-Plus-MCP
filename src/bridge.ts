@@ -224,6 +224,20 @@ export async function startBridge(config: BridgeConfig = {}): Promise<RunningBri
         removeExpiredSessions();
         if (sessions.size >= 16) return sendJson(response, 429, { ok: false, error: "Too many PTPP sessions; close unused sessions first" });
         const body = sessionOpenRequestSchema.parse(await readBody(request));
+        // A Chrome extension update restarts its worker with a new build while
+        // the old bridge session may still be alive. Replace only an older
+        // version of the same extension/browser pair; multiple profiles on the
+        // same version remain independent sessions.
+        for (const [existingId, existing] of sessions) {
+          if (
+            existing.metadata.extensionId === body.extensionId &&
+            existing.metadata.browser === body.browser &&
+            existing.metadata.extensionVersion !== body.extensionVersion
+          ) {
+            closeSession(existing);
+            sessions.delete(existingId);
+          }
+        }
         const id = createId();
         const now = Date.now();
         const session: Session = {

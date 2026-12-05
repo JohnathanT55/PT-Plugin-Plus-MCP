@@ -153,6 +153,23 @@ try {
     body: JSON.stringify({ requestId: "request-unknown1", capability: "site.passwords", input: {} }),
   });
   assert.equal(unknownCapability.status, 400);
+
+  const replacementOpen = await fetch(`http://${bridge.host}:${bridge.port}/v1/session/open`, {
+    method: "POST",
+    headers: { Authorization: "Bearer test-token", "Content-Type": "application/json" },
+    body: JSON.stringify({
+      protocol: 1,
+      extensionId: "test-extension",
+      extensionVersion: "2.2.0",
+      browser: "chrome",
+      capabilities: [],
+    }),
+  });
+  assert.equal(replacementOpen.status, 200);
+  const replacementPayload = (await replacementOpen.json()) as { sessionId: string };
+  const listed = await (await fetch(`http://${bridge.host}:${bridge.port}/v1/sessions`, { headers: { Authorization: "Bearer test-token" } })).json() as { sessions: Array<{ sessionId: string; extensionVersion: string }> };
+  assert.deepEqual(listed.sessions.map((item) => item.sessionId), [replacementPayload.sessionId], "a newer extension build replaces the stale same-browser session");
+  assert.equal(listed.sessions[0]?.extensionVersion, "2.2.0");
 } finally {
   await bridge.close();
 }
