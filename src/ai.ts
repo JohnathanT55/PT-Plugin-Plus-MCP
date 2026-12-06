@@ -102,6 +102,29 @@ type ChatMessage = {
 };
 type ToolCall = { id: string; type: "function"; function: { name: string; arguments: string } };
 
+/**
+ * Keep opaque workflow references inside the local bridge.  The provider still
+ * receives a valid assistant tool-call transcript, but it must not be able to
+ * echo job/result/session refs back to the user on a later turn.  The actual
+ * call is executed from `calls` before this projection is appended to the
+ * provider-visible message list; assistantTools restores the current workflow
+ * job locally when a follow-up capability omits the opaque argument.
+ */
+function hideOpaqueToolArguments(calls: ToolCall[]): ToolCall[] {
+  return calls.map((call) => {
+    let parsed: unknown = {};
+    try { parsed = JSON.parse(call.function.arguments); } catch { parsed = {}; }
+    const safe = protectToolResult(parsed);
+    return {
+      ...call,
+      function: {
+        ...call.function,
+        arguments: JSON.stringify(safe && typeof safe === "object" ? safe : {}),
+      },
+    };
+  });
+}
+
 function readToolCalls(payload: unknown): ToolCall[] {
   const calls = (payload as { choices?: Array<{ message?: { tool_calls?: unknown } }> })?.choices?.[0]?.message?.tool_calls;
   if (!Array.isArray(calls)) return [];
@@ -126,6 +149,28 @@ export function boundedToolContent(value: unknown, budget = 64 * 1024): string {
   if (Buffer.byteLength(serialized, "utf8") <= budget) return serialized;
   // Never silently cut requirements or numeric values halfway through a row.
   return JSON.stringify({ ok: false, error: { code: "context_budget", message: "Result exceeds model context budget; request fewer items or narrower siteIds. No rows were included." } });
+}
+
+const tableCells = (line: string): number => line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").length;
+const isTableSeparator = (line: string): boolean => /^\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)*\|?$/.test(line.trim());
+
+/**
+ * Join a length-limited answer with its continuation.  Providers often restart
+ * an interrupted Markdown table by repeating its header; drop that repeated
+ * header and the truncated trailing row so the rendered table stays intact.
+ */
+export function mergeContinuation(previous: string, next: string): string {
+  const nextLines = next.replace(/^\s*\n/, "").split("\n");
+  const header = nextLines[0]?.trim() ?? "";
+  if (header.startsWith("|") && isTableSeparator(nextLines[1] ?? "")) {
+    const previousLines = previous.split("\n");
+    if (previousLines.some((line) => line.trim() === header)) {
+      const last = previousLines.at(-1)?.trim() ?? "";
+      if (last.startsWith("|") && !isTableSeparator(last) && tableCells(last) < tableCells(header)) previousLines.pop();
+      return `${previousLines.join("\n")}\n${nextLines.slice(2).join("\n")}`;
+    }
+  }
+  return `${previous}\n${next}`;
 }
 
 export async function requestAiAssistant(input: AiAssistRequest, config: AiRuntimeConfig, tools?: AiTools): Promise<AiAssistResponse> {
@@ -202,7 +247,7 @@ export async function requestAiAssistant(input: AiAssistRequest, config: AiRunti
         return finishResponse(assembledText.trim());
       }
       const visibleText = continuationCount > 0 ? stripCompletionMarker(parsed.text) : parsed.text;
-      if (visibleText) assembledText = assembledText ? `${assembledText}\n${visibleText}` : visibleText;
+      if (visibleText) assembledText = assembledText ? mergeContinuation(assembledText, visibleText) : visibleText;
       responseModel ??= parsed.model;
       if (
         parsed.finishReason === "length" &&
@@ -229,7 +274,7 @@ export async function requestAiAssistant(input: AiAssistRequest, config: AiRunti
     messages.push({
       role: "assistant",
       content: null,
-      tool_calls: calls,
+      tool_calls: hideOpaqueToolArguments(calls),
       ...(readReasoningContent(payload) ? { reasoning_content: readReasoningContent(payload) } : {}),
     });
     for (const call of calls) {

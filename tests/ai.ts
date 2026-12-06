@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { normalizeEndpoint, requestAiAssistant } from "../src/ai.js";
+import { mergeContinuation, normalizeEndpoint, requestAiAssistant } from "../src/ai.js";
 import { sanitizeAiRequest } from "../src/protocol.js";
 import { createAssistantTools, protectToolResult, type AiTools } from "../src/assistantTools.js";
 
@@ -224,16 +224,18 @@ globalThis.fetch = async (_input, init) => {
   const body = JSON.parse(String(init?.body));
   s4ProviderMessages = body.messages;
   if (s4ProviderRound === 1) return new Response(JSON.stringify({ choices: [{ finish_reason: "tool_calls", message: { content: "", tool_calls: [{ id: "s4-start", type: "function", function: { name: "ptpp__search__start", arguments: JSON.stringify({ keyword: "K-On" }) } }] } }] }));
+  if (s4ProviderRound === 2) return new Response(JSON.stringify({ choices: [{ finish_reason: "tool_calls", message: { content: "", tool_calls: [{ id: "s4-status", type: "function", function: { name: "ptpp__search__status", arguments: JSON.stringify({ jobId: "opaque-job-A" }) } }] } }] }));
   return new Response(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: "我开始搜索了。" } }] }));
 };
 const s4Response = await requestAiAssistant({ mode: "assist", conversationId: s4ConversationId, prompt: "请搜索 K-On" }, { endpoint: "https://example.test/v1", model: "model", apiKey: "secret", timeoutMs: 1_000 }, searchTools);
 assert(s4Response.text.includes("搜索结果页已打开"), "AI response reports only a confirmed presentation");
-assert.deepEqual(s4Calls.map((call) => call.capability), ["ptpp.search.start", "ptpp.search.status", "ptpp.search.results", "ptpp.search.present"], "search automatically follows start → status → results → present");
+assert.deepEqual(s4Calls.map((call) => call.capability), ["ptpp.search.start", "ptpp.search.status", "ptpp.search.status", "ptpp.search.results", "ptpp.search.present"], "search automatically follows model status plus start → status → results → present");
 const modelVisibleS4 = JSON.stringify(s4ProviderMessages);
 assert.equal(modelVisibleS4.includes("opaque-job-A"), false, "opaque job IDs are kept in the local bridge");
 assert.equal(modelVisibleS4.includes("opaque-result-A"), false, "result references are kept in the local bridge");
 assert.equal(modelVisibleS4.includes("one-shot-presentation"), false, "presentation IDs never reach the provider");
 assert.equal(modelVisibleS4.includes(s4ConversationId), false, "conversation scope is never sent to the provider");
+assert.equal(JSON.stringify(protectToolResult({ requestId: "opaque-request", confirmationId: "opaque-confirmation" })).includes("opaque-request"), false, "bridge and confirmation IDs never reach the provider");
 
 const previewTools = await createAssistantTools(s4Bridge, { mode: "assist", conversationId: s4ConversationId, prompt: "预检第一个结果的下载目标，不要提交下载" }, "s4-session");
 assert(previewTools);
@@ -258,5 +260,17 @@ await otherConversation.execute("ptpp__search__status", {});
 assert.deepEqual(s4Calls.at(-1).input, {}, "one conversation cannot inherit another conversation's latest job");
 
 globalThis.fetch = originalFetch;
+
+assert.equal(
+  mergeContinuation("| 站点 | 缺口 |\n|---|---|\n| A | 1 |\n| B |", "| 站点 | 缺口 |\n|---|---|\n| B | 2 |\n\n完成"),
+  "| 站点 | 缺口 |\n|---|---|\n| A | 1 |\n| B | 2 |\n\n完成",
+  "a continuation that restarts a table drops the repeated header and the truncated row",
+);
+assert.equal(mergeContinuation("第一段", "第二段"), "第一段\n第二段", "plain continuations are joined unchanged");
+assert.deepEqual(
+  protectToolResult({ expiresAt: Date.UTC(2026, 11, 6), nextLevel: { expectedAt: Date.UTC(2027, 2, 7) }, uploaded: 4_060_496_441_376 }),
+  { expiresAt: "2026-12-06T00:00:00.000Z", nextLevel: { expectedAt: "2027-03-07T00:00:00.000Z" }, uploaded: 4_060_496_441_376 },
+  "millisecond timestamps reach the model as ISO dates while byte counts stay numeric",
+);
 
 console.log("MCP AI protocol tests passed");
