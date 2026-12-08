@@ -125,10 +125,16 @@ function hideOpaqueToolArguments(calls: ToolCall[]): ToolCall[] {
   });
 }
 
+const MAX_TOOL_CALLS_PER_STEP = 4;
+const MAX_TOOL_CALLS_IN_RESPONSE = 32;
+
 function readToolCalls(payload: unknown): ToolCall[] {
   const calls = (payload as { choices?: Array<{ message?: { tool_calls?: unknown } }> })?.choices?.[0]?.message?.tool_calls;
   if (!Array.isArray(calls)) return [];
-  if (calls.length > 4) throw new Error("AI 响应请求了过多工具");
+  // Some OpenAI-compatible models fan out many parallel calls for broad
+  // questions. Accept a bounded batch and answer the overflow with tool errors
+  // instead of failing the whole turn.
+  if (calls.length > MAX_TOOL_CALLS_IN_RESPONSE) throw new Error("AI 响应请求了过多工具");
   const result: ToolCall[] = [];
   for (const item of calls) {
     if (typeof item?.id !== "string" || item.id.length > 200 || item.type !== "function" || typeof item.function?.name !== "string" || typeof item.function?.arguments !== "string" || item.function.arguments.length > 8_000) throw new Error("AI 响应工具格式无效");
@@ -277,11 +283,14 @@ export async function requestAiAssistant(input: AiAssistRequest, config: AiRunti
       tool_calls: hideOpaqueToolArguments(calls),
       ...(readReasoningContent(payload) ? { reasoning_content: readReasoningContent(payload) } : {}),
     });
+    let stepCalls = 0;
     for (const call of calls) {
       let result: unknown;
-      if (executed >= 8) result = { ok: false, error: { code: "call_limit", message: "Tool call limit reached; summarize only known results" } };
+      if (stepCalls >= MAX_TOOL_CALLS_PER_STEP) result = { ok: false, error: { code: "step_limit", message: "Too many tools in one step; request fewer tools at a time" } };
+      else if (executed >= 8) result = { ok: false, error: { code: "call_limit", message: "Tool call limit reached; summarize only known results" } };
       else {
         executed++;
+        stepCalls++;
         try { result = await tools!.execute(call.function.name, JSON.parse(call.function.arguments)); }
         catch { result = { ok: false, error: { code: "invalid_tool_call", message: "Tool arguments or capability execution failed" } }; }
       }

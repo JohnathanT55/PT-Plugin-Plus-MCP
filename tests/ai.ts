@@ -64,6 +64,32 @@ assert.equal(toolResponse.text, "下一等级还差 2");
 assert.equal(calls, 1);
 assert.equal(JSON.stringify(capturedMessages).includes('"role":"tool"'), true);
 
+// A broad question may fan out more parallel tools than one step allows. The
+// overflow gets a tool error and every tool_call_id still receives a reply.
+let fanOutExecuted = 0;
+let fanOutRound = 0;
+let fanOutToolReplies: any[] = [];
+const fanOutTools: AiTools = {
+  tools: [{ type: "function", function: { name: "ptpp__sites__list", description: "List sites", parameters: { type: "object", properties: {} } } }],
+  execute: async () => { fanOutExecuted++; return { ok: true, result: { items: [] } }; },
+  fallbackContext: async () => ({ status: "unused" }),
+};
+globalThis.fetch = async (_input, init) => {
+  fanOutRound++;
+  if (fanOutRound === 1) {
+    const toolCalls = Array.from({ length: 6 }, (_, index) => ({ id: `fan-${index}`, type: "function", function: { name: "ptpp__sites__list", arguments: "{}" } }));
+    return new Response(JSON.stringify({ choices: [{ finish_reason: "tool_calls", message: { content: "", tool_calls: toolCalls } }] }), { status: 200 });
+  }
+  fanOutToolReplies = JSON.parse(String(init?.body)).messages.filter((message: any) => message.role === "tool");
+  return new Response(JSON.stringify({ choices: [{ message: { content: "可以查询站点数据" } }], model: "local" }), { status: 200 });
+};
+const fanOutResponse = await requestAiAssistant({ mode: "assist", prompt: "介绍你可以查询哪些数据" }, { endpoint: "https://example.test/v1", model: "model", apiKey: "secret", timeoutMs: 1_000 }, fanOutTools);
+assert.equal(fanOutResponse.text, "可以查询站点数据");
+assert.equal(fanOutExecuted, 4, "only four tools run in one step");
+assert.deepEqual(fanOutToolReplies.map((message) => message.tool_call_id), ["fan-0", "fan-1", "fan-2", "fan-3", "fan-4", "fan-5"]);
+assert.match(fanOutToolReplies[4].content, /step_limit/);
+assert.match(fanOutToolReplies[5].content, /step_limit/);
+
 let continuationCalls = 0;
 globalThis.fetch = async (_input, init) => {
   continuationCalls++;
