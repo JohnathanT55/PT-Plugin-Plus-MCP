@@ -25,6 +25,8 @@ export const sessionOpenRequestSchema = z.object({
   extensionId: z.string().min(1).max(200),
   extensionVersion: z.string().min(1).max(80),
   browser: z.string().min(1).max(80),
+  /** Random per-profile id; a reopened session replaces that profile's stale one. */
+  instanceId: z.string().regex(/^[A-Za-z0-9_-]{16,64}$/).optional(),
   capabilities: z.array(capabilityDescriptorSchema).max(200),
 });
 export type SessionOpenRequest = z.infer<typeof sessionOpenRequestSchema>;

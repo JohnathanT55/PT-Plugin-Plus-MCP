@@ -224,16 +224,20 @@ export async function startBridge(config: BridgeConfig = {}): Promise<RunningBri
         removeExpiredSessions();
         if (sessions.size >= 16) return sendJson(response, 429, { ok: false, error: "Too many PTPP sessions; close unused sessions first" });
         const body = sessionOpenRequestSchema.parse(await readBody(request));
-        // A Chrome extension update restarts its worker with a new build while
-        // the old bridge session may still be alive. Replace only an older
-        // version of the same extension/browser pair; multiple profiles on the
-        // same version remain independent sessions.
+        // A reloaded extension opens a new session while its previous one may
+        // still be alive until TTL. With an instance id, replace that profile's
+        // previous session regardless of version, so rebuilds at the same
+        // version do not leave duplicates; other profiles have their own id.
+        // Without one (older PTPP), replace only an older version of the same
+        // extension/browser pair.
         for (const [existingId, existing] of sessions) {
-          if (
-            existing.metadata.extensionId === body.extensionId &&
-            existing.metadata.browser === body.browser &&
-            existing.metadata.extensionVersion !== body.extensionVersion
-          ) {
+          const sameExtension = existing.metadata.extensionId === body.extensionId && existing.metadata.browser === body.browser;
+          // A session without an id comes from an older build; the version rule
+          // still applies to it so the first upgrade does not leave it behind.
+          const replaces = existing.metadata.instanceId
+            ? sameExtension && existing.metadata.instanceId === body.instanceId
+            : sameExtension && existing.metadata.extensionVersion !== body.extensionVersion;
+          if (replaces) {
             closeSession(existing);
             sessions.delete(existingId);
           }
@@ -249,6 +253,7 @@ export async function startBridge(config: BridgeConfig = {}): Promise<RunningBri
             extensionId: body.extensionId,
             extensionVersion: body.extensionVersion,
             browser: body.browser,
+            ...(body.instanceId ? { instanceId: body.instanceId } : {}),
           },
           capabilities: new Map(body.capabilities.map((capability) => [capability.id, capability])),
           queue: [],

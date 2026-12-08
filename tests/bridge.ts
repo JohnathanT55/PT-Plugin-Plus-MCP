@@ -170,6 +170,44 @@ try {
   const listed = await (await fetch(`http://${bridge.host}:${bridge.port}/v1/sessions`, { headers: { Authorization: "Bearer test-token" } })).json() as { sessions: Array<{ sessionId: string; extensionVersion: string }> };
   assert.deepEqual(listed.sessions.map((item) => item.sessionId), [replacementPayload.sessionId], "a newer extension build replaces the stale same-browser session");
   assert.equal(listed.sessions[0]?.extensionVersion, "2.2.0");
+
+  // Same version reloads replace only the session of the same profile.
+  const openWithInstance = async (instanceId: string, browser = "chrome") => {
+    const opened = await fetch(`http://${bridge.host}:${bridge.port}/v1/session/open`, {
+      method: "POST",
+      headers: { Authorization: "Bearer test-token", "Content-Type": "application/json" },
+      body: JSON.stringify({ protocol: 1, extensionId: "test-extension", extensionVersion: "2.2.0", browser, instanceId, capabilities: [] }),
+    });
+    assert.equal(opened.status, 200);
+    return ((await opened.json()) as { sessionId: string }).sessionId;
+  };
+  const listIds = async () => ((await (await fetch(`http://${bridge.host}:${bridge.port}/v1/sessions`, { headers: { Authorization: "Bearer test-token" } })).json()) as { sessions: Array<{ sessionId: string }> }).sessions.map((item) => item.sessionId).sort();
+  const profileA = await openWithInstance("profileAAAAAAAAAAAAAAAAAAAAAAAAA");
+  const profileB = await openWithInstance("profileBBBBBBBBBBBBBBBBBBBBBBBBB");
+  const edgeA = await openWithInstance("profileAAAAAAAAAAAAAAAAAAAAAAAAA", "edge");
+  assert.equal((await listIds()).includes(replacementPayload.sessionId), true, "a same-version session without instance id is kept");
+  const profileAReloaded = await openWithInstance("profileAAAAAAAAAAAAAAAAAAAAAAAAA");
+  const ids = await listIds();
+  assert.equal(ids.includes(profileA), false, "a reload at the same version replaces that profile's stale session");
+  assert.equal(ids.includes(profileAReloaded), true);
+  assert.equal(ids.includes(profileB), true, "another profile on the same browser stays connected");
+  assert.equal(ids.includes(edgeA), true, "another browser stays connected");
+  // Upgrading from a build without instance ids replaces the older session.
+  const legacy = await fetch(`http://${bridge.host}:${bridge.port}/v1/session/open`, {
+    method: "POST",
+    headers: { Authorization: "Bearer test-token", "Content-Type": "application/json" },
+    body: JSON.stringify({ protocol: 1, extensionId: "test-extension", extensionVersion: "2.1.9", browser: "firefox", capabilities: [] }),
+  });
+  const legacyId = ((await legacy.json()) as { sessionId: string }).sessionId;
+  const upgraded = await openWithInstance("profileCCCCCCCCCCCCCCCCCCCCCCCCC", "firefox");
+  assert.equal((await listIds()).includes(legacyId), false, "the first upgrade with an instance id replaces the older legacy session");
+  assert.equal((await listIds()).includes(upgraded), true);
+  const badInstance = await fetch(`http://${bridge.host}:${bridge.port}/v1/session/open`, {
+    method: "POST",
+    headers: { Authorization: "Bearer test-token", "Content-Type": "application/json" },
+    body: JSON.stringify({ protocol: 1, extensionId: "test-extension", extensionVersion: "2.2.0", browser: "chrome", instanceId: "short", capabilities: [] }),
+  });
+  assert.equal(badInstance.status, 400, "malformed instance ids are rejected");
 } finally {
   await bridge.close();
 }
