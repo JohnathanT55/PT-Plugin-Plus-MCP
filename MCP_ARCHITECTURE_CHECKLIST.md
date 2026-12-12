@@ -11,7 +11,7 @@
 
 - [x] 在主插件中建立 capability registry。
 - [x] 为已注册业务定义稳定的 capability、输入和 action 标识，不依赖 DOM 坐标；未覆盖页面仍列在 PTPP 的覆盖清单中。
-- [ ] 让按钮和表单先调用共享 command/service，再由 MCP 调用同一 command/service。
+- [ ] 让按钮和表单先调用共享 command/service，再由 MCP 调用同一 command/service。（注：主线核心页面与 `refactor` 已完成主要业务 commandBus 收口，仅剩长尾页面/即时偏好项待后续迭代。）
 - [x] 为站点、搜索、用户数据、签到、下载器、收藏、辅种、备份建立当前范围内的工具分组。
 - [x] 提供 capability discovery：工具名称、参数、返回值、权限等级和当前可用状态。
 - [x] 当前 capability 复用 PTPP 已有站点和下载器消息入口，不复制站点和下载器业务逻辑；完整 UI command/service 收口仍待后续批次。
@@ -29,10 +29,10 @@
 
 ## 外部 MCP 连接
 
-- [ ] 评估 Native Messaging 作为正式桥接方式。
+- [x] 评估 Native Messaging 作为正式桥接方式（已决议：PTPP `3444b7e4` 移除遗留 NativeBridge stub，v1.0.0 正式采用本机回环 HTTP bridge，暂不引入 Native Messaging）。
 - [x] 经过随机令牌认证的 localhost HTTP bridge 已作为第一阶段开发桥接方式实现。
 - [x] capability session 的 open/poll/request/response/close 通道已实现，并限制为已注册能力。
-- [ ] 明确扩展无法自行提供标准 stdio MCP 服务。
+- [x] 明确扩展无法自行提供标准 stdio MCP 服务（已在 [`docs/PRODUCT_OVERVIEW.md`](./docs/PRODUCT_OVERVIEW.md) 及 README 明确）。
 - [x] 外部桥接关闭或不可用时，不影响 PTPP 正常启动。
 - [x] 标准 MCP stdio 适配器提供 session discovery、capability discovery 和受控通用调用。
 - [x] 多个 PTPP profile 同时连接时要求显式 `sessionId`，不会跨 profile 广播调用。
@@ -50,10 +50,10 @@
 - [x] 默认关闭外部 MCP 桥接。
 - [x] Cookie、密码、API Key、WebDAV 凭据永不进入 AI 请求上下文或工具返回值。
 - [x] 已注册写操作使用 allowlist 和 PTPP 签发的一次性确认令牌；扩展侧 operation journal 保存脱敏结果摘要、去重关系及中断后的 `unknown` 状态。
-- [ ] 尚未把所有页面表单、恢复/清理、站点/下载器配置和内容页动作纳入同一审计/确认闭环。
+- [ ] 尚未把所有页面表单、恢复/清理、站点/下载器配置和内容页动作纳入同一审计/确认闭环。（注：核心写操作与确认链路已闭环，剩余直接写 store 的长尾即时偏好留待后续全量审计批次。）
 - [x] MCP adapter 不为确认级操作伪造确认令牌；此类操作要求 PTPP 拥有者确认流程。
 - [x] 已注册写操作要求二次确认；删除、批量下载提交和下载历史重试已完成确认接入。备份恢复/清理已在真实 Chrome/MCP 中完成 config-only 恢复与批量清理写入验收，并保留对应审计记录。
-- [ ] 站点搜索和签到设置限流，并保留 `needs_manual` 状态。
+- [x] 站点搜索和签到设置限流，并保留 `needs_manual` 状态（PTPP `1889553c` 已接入 `siteRateLimiter` 与串行去重门禁）。
 
 ## 只读回归工具
 

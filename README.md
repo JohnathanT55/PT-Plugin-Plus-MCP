@@ -19,10 +19,11 @@ PTPP 本身仍然是浏览器扩展。MCP 服务不读取浏览器配置文件�
 
 ### 1. 准备环境
 
-安装 Node.js 22 或更高版本，并确认 PowerShell 中可以运行：
+安装 Node.js 22 或更高版本以及 pnpm（建议通过 `corepack enable` 启用，或与当前工作区一致的 pnpm 11+），并确认 PowerShell 中可以运行：
 
 ```powershell
 node --version
+pnpm --version
 ```
 
 然后在本仓库目录执行：
@@ -118,6 +119,18 @@ AI 助手可以在 PTPP 已开放的范围内：
 本项目是 PTPP 的独立可选组件，不是浏览器插件。PTPP 项目主页：<https://github.com/JohnathanT55/PT-Plugin-Plus>。
 
 更多说明见 [`docs/PRODUCT_OVERVIEW.md`](./docs/PRODUCT_OVERVIEW.md) 和 [GitHub Wiki](https://github.com/JohnathanT55/PT-Plugin-Plus-MCP/wiki)。需要 stdio 的高级接入方式请参阅 [配置模型与令牌](https://github.com/JohnathanT55/PT-Plugin-Plus-MCP/wiki/CONFIGURATION)。
+
+## 版本兼容矩阵与发布
+
+本仓库作为独立 Release 发布（提供源码包/发行压缩包与对应 Git 标签），不捆绑在扩展 ZIP 中。兼容关系如下：
+
+| PTPP | PT-Plugin-Plus-MCP | 状态 |
+|---|---|---|
+| `2.2.0-rc1` | `1.0.0-rc1` | RC 联调 |
+| `2.2.0` | `1.0.0` | 正式兼容组合 |
+
+- 浏览器支持口径：PTPP 官方发布目标为 Chrome Manifest V3；Edge 属于 Tier 2（社区可用），已验证与本服务的独立 session 路由与重载替换。
+- 默认端口：`19799`（仅监听 `127.0.0.1`），通过 `.env` 中的 `PTPP_MCP_BRIDGE_TOKEN` 鉴权；使用 `pnpm start` 或 `scripts/start-bridge.ps1` 启动。
 
 ## License
 

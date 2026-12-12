@@ -119,7 +119,7 @@ export interface BridgeStatus {
 export const bridgeHandshakeResponse: BridgeHandshakeResponse = {
   ok: true,
   protocol: PTPP_MCP_PROTOCOL_VERSION,
-  serverVersion: "0.1.0",
+  serverVersion: "1.0.0",
   status: "ready",
   capabilities: ["assistant.chat", "assistant.test", "capability.sessions"],
 };

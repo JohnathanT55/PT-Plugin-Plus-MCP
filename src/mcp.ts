@@ -63,7 +63,7 @@ async function callRegisteredCapability(
 
 /** Stable tools discover the extension's live registry; no DOM/browser APIs. */
 export function createMcpServer(bridge: CapabilityBridge): McpServer {
-  const server = new McpServer({ name: "pt-plugin-plus", version: "0.2.0" }, { maxToolInputElements: 5_000 });
+  const server = new McpServer({ name: "pt-plugin-plus", version: "1.0.0" }, { maxToolInputElements: 5_000 });
   server.registerTool("ptpp_sessions", {
     description: "List connected PTPP extension sessions. No credentials are returned. With multiple sessions, specify sessionId explicitly.",
     inputSchema: {},
