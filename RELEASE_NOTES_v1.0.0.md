@@ -26,12 +26,12 @@ Get-FileHash -Algorithm SHA256 .\PT-Plugin-Plus-MCP-v1.0.0-windows-x64.zip
 
 | 文件 | SHA-256 |
 | --- | --- |
-| EXE | `d7db5882b5712570a3e9efa2ea10310d972432ce0baeb965816ef26bfdbfb0f8` |
+| EXE | `c7585805600c7fc1e38fd9cb202e4eb58320184540a667184dde01964c85f88d` |
 | ZIP | `b897efd1d99023b490e8f0c35444f288ccd6fd07570130867e0e50cd01472a3f` |
 
 ## 新用户
 
-1. **安装版**运行安装向导，默认安装在当前用户的 `%LOCALAPPDATA%\Programs\PTPP-MCP`，完成后从开始菜单打开 PTPP-MCP。**绿色版**完整解压到独立目录，双击 `PTPP-MCP.exe`。
+1. **安装版**打开后默认显示简体中文，可在首屏下拉菜单选择 English。默认安装在当前用户的 `%LOCALAPPDATA%\Programs\PTPP-MCP`，完成后从开始菜单打开 PTPP-MCP。**绿色版**完整解压到独立目录，双击 `PTPP-MCP.exe`。
 2. 在管理页点击「配对浏览器」。在 PTPP「常规设置 → AI 助手」中启用连接，填写本机服务地址与配对令牌，点击「测试连接」。每个浏览器配置文件只需单独配对一次。
 3. 在概览查看在线状态。需要 AI 时，再到「设置」填写模型服务地址、模型名称和所需密钥。点击「测试模型」会发送一条短请求，服务商可能计费。
 

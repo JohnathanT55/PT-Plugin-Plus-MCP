@@ -15,6 +15,10 @@ DisableProgramGroupPage=yes
 UninstallDisplayIcon={app}\PTPP-MCP.exe
 SetupIconFile=Tray.ico
 WizardStyle=modern dynamic
+; Start in the first listed language even on English Windows and on upgrades.
+LanguageDetectionMethod=none
+UsePreviousLanguage=no
+ShowLanguageDialog=yes
 Compression=lzma2/normal
 SolidCompression=yes
 CloseApplications=no
