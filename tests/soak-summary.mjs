@@ -17,6 +17,7 @@ assert.equal(report.sampleCount, 60);
 assert.equal(report.durationSeconds, 3540);
 assert.equal(report.singleCorePercent, 1);
 assert.equal(report.longestSamePairHealthyRun, 60);
+assert.equal(report.longestSamePairHealthySeconds, 3540);
 assert.equal(report.gapCount, 0);
 assert.deepEqual(report.combinedPrivateMiB, {
   min: 34, max: 93, median: 63.5, p95: 90, first15min: 41, last15min: 86, delta: 45,
@@ -38,6 +39,18 @@ assert.equal(partial.singleCorePercent, 1);
 assert.equal(partial.gapCount, 1);
 assert.equal(partial.gaps[0].seconds, 300);
 assert.equal(partial.longestSamePairHealthyRun, 2);
+assert.equal(partial.longestSamePairHealthySeconds, 60);
+const day = Array.from({ length: 1441 }, (_, i) => sample(i));
+assert.equal(summarize(day).longestSamePairHealthySeconds, 86400);
+assert.equal(summarize(day.slice(0, -1)).longestSamePairHealthySeconds, 86340);
+const restarted = summarize(day.map((row, i) =>
+  i < 600 ? row : { ...row, workerSince: stamp(600) }));
+assert.equal(restarted.durationSeconds, 86400);
+assert.equal(restarted.longestSamePairHealthySeconds, 50400);
+assert.equal(restarted.combinedPrivateMiB.delta, null);
+const interrupted = summarize(day.filter((_, i) => i !== 720));
+assert.equal(interrupted.longestSamePairHealthySeconds, 43140);
+assert.equal(interrupted.combinedWorkingSetMiB.delta, null);
 assert.equal(partial.health["process-error"], 1);
 assert.equal(partial.combinedPrivateMiB.delta, null);
 const unavailable = summarize([{ utc: stamp(0), status: "process-error" }]);

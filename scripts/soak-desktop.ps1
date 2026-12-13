@@ -6,7 +6,7 @@ param(
     [Parameter(Mandatory)][string] $OutputFile,
     [ValidateRange(5,600)][int] $IntervalSeconds = 60,
     [ValidateRange(1,120)][int] $ProbeEvery = 10,
-    [DateTimeOffset] $Until = [DateTimeOffset]::UtcNow.AddHours(24)
+    [DateTimeOffset] $Until
 )
 $ErrorActionPreference = "Stop"
 $root = (Resolve-Path -LiteralPath $Directory).Path
@@ -16,7 +16,7 @@ $probe = Join-Path $PSScriptRoot 'desktop-probe.mjs'
 $node = (Get-Command node -CommandType Application | Select-Object -First 1).Source
 $path = [IO.Path]::GetFullPath($OutputFile)
 if (Test-Path -LiteralPath $path) { throw 'Choose a new output file per run.' }
-if ($Until -le [DateTimeOffset]::UtcNow) { throw 'Until must be in the future.' }
+if ($PSBoundParameters.ContainsKey('Until') -and $Until -le [DateTimeOffset]::UtcNow) { throw 'Until must be in the future.' }
 [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path)) | Out-Null
 $utf8 = [Text.UTF8Encoding]::new($false)
 $tray = $null
@@ -30,8 +30,13 @@ $http.AllowAutoRedirect = $false
 $client = [System.Net.Http.HttpClient]::new($http)
 $client.Timeout = [TimeSpan]::FromSeconds(4)
 try {
-    do {
+    while ($true) {
         $now = [DateTimeOffset]::UtcNow
+        if ($round -eq 0) {
+            $sampleTime = $now
+            if (!$PSBoundParameters.ContainsKey('Until')) { $Until = $now.AddHours(24) }
+        }
+        $lastSample = $now -ge $Until
         $sample = [ordered]@{ utc=$now.ToString('o'); index=$round; status='unavailable' }
         $checking = 'process'
         try {
@@ -69,7 +74,7 @@ try {
             $sample.healthMs = $watch.ElapsedMilliseconds
             if (!$json.ok -or $json.service -ne 'pt-plugin-plus-mcp' -or $json.protocol -ne 1) { throw 'Unrecognized bridge' }
             $sample.status = 'healthy'
-            if ($now -ge $nextProbe -or $now.AddSeconds($IntervalSeconds) -ge $Until) {
+            if ($now -ge $nextProbe -or $lastSample) {
                 $checking = 'owner'
                 $listener = @(Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
                 if ($listener.Count -ne 1 -or $listener[0].OwningProcess -ne $worker.Id) { throw 'Changed listener' }
@@ -85,12 +90,17 @@ try {
         [IO.File]::AppendAllText($path, (($sample | ConvertTo-Json -Depth 5 -Compress) + [Environment]::NewLine), $utf8)
         if ($round -eq 0) { Write-Output ('Sampling started ' + $sample.status + ' ' + $sample.probe.status) }
         $round++
+        if ($lastSample) { break }
         $sampleTime = $sampleTime.AddSeconds($IntervalSeconds)
+        if ($sampleTime -gt $Until) { $sampleTime = $Until }
+        # After a long pause take one fresh observation, never backfill missed minutes.
         $remaining = ($sampleTime - [DateTimeOffset]::UtcNow).TotalMilliseconds
-        if ($remaining -le 0) { $sampleTime = [DateTimeOffset]::UtcNow; $remaining = 0 }
-        if ($sampleTime -ge $Until) { break }
-        if ($remaining -gt 0) { Start-Sleep -Milliseconds ([int]$remaining) }
-    } while ([DateTimeOffset]::UtcNow -lt $Until)
+        if ($remaining -le 0) { $sampleTime = [DateTimeOffset]::UtcNow }
+        while ($remaining -gt 0) {
+            Start-Sleep -Milliseconds ([int][Math]::Ceiling($remaining))
+            $remaining = ($sampleTime - [DateTimeOffset]::UtcNow).TotalMilliseconds
+        }
+    }
 } finally {
     $client.Dispose()
     if ($worker) { $worker.Dispose() }

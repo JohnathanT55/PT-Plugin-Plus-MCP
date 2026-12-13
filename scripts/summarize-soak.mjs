@@ -32,6 +32,7 @@ export function summarize(rows, intervalSeconds = 60) {
   const timestamps = rows.map(row => Date.parse(row.utc));
   const gaps = [];
   let cpu = 0, coveredMs = 0, consecutive = 0, longest = 0;
+  let segmentStart = 0, longestMs = 0;
   for (const [index, row] of rows.entries()) {
     const time = timestamps[index], prev = rows[index - 1];
     if (!Number.isFinite(time) || (prev && time <= timestamps[index - 1]))
@@ -52,6 +53,8 @@ export function summarize(rows, intervalSeconds = 60) {
       cpu += row.cpuSeconds - prev.cpuSeconds;
     }
     consecutive = row.status === "healthy" ? (comparable ? consecutive + 1 : 1) : 0;
+    if (!comparable) segmentStart = time;
+    longestMs = Math.max(longestMs, time - segmentStart);
     longest = Math.max(longest, consecutive);
   }
   const start = timestamps[0], end = timestamps.at(-1);
@@ -65,7 +68,8 @@ export function summarize(rows, intervalSeconds = 60) {
     const first = window(valid.filter(row => Date.parse(row.utc) < start + 900000));
     const last = window(valid.filter(row => Date.parse(row.utc) > end - 900000));
     return { ...stats(valid.map(get)), first15min: first, last15min: last,
-      delta: first === null || last === null || end - start < 1800000 ? null : round(last - first) };
+      delta: first === null || last === null || end - start < 1800000 || longest !== rows.length
+        ? null : round(last - first) };
   };
   const identity = key => [...new Set(probes.flatMap(p => p[key] ?? [])
     .filter(v => key === "versions" ? typeof v === "string" && /^[0-9][0-9A-Za-z.+_-]{0,48}$/.test(v) :
@@ -73,6 +77,7 @@ export function summarize(rows, intervalSeconds = 60) {
   return {
     start: formatTime(start), end: formatTime(end), durationSeconds: round((end - start) / 1000),
     sampleCount: rows.length, longestSamePairHealthyRun: longest,
+    longestSamePairHealthySeconds: longestMs / 1000,
     health: tally(rows.map(row => row.status),
       ["healthy", "owner-error", "process-error", "health-error", "probe-error", "unavailable"]),
     gapCount: gaps.length, gaps, trayStarts: tray.length, workerStarts: workers.length,
