@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { createServer } from "node:http";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -46,7 +46,9 @@ async function start(state, importing = false) {
     env: importing ? { ...env, PTPP_MCP_IMPORT_ENV: file } : env, stdio: ["pipe", "pipe", "inherit"] });
   done = once(child, "exit");
   lines = createInterface({input: child.stdout})[Symbol.asyncIterator]();
-  assert.equal((await lines.next()).value, state);
+  const initial = (await lines.next()).value;
+  if (state === "FRESH") assert.ok(["READY", "BUSY"].includes(initial));
+  else assert.equal(initial, state);
   if (state === "ERROR") {
     assert.equal((await done)[0], 2);
     return;
@@ -135,6 +137,31 @@ try {
   writeFileSync(settingsFile, "bad-data");
   await start("ERROR");
   assert.equal(readFileSync(settingsFile, "utf8"), "bad-data");
+  // A new user has neither a legacy file nor a DPAPI profile. An occupied
+  // default port must still allow setup through the separate manager.
+  rmSync(settingsFile);
+  rmSync(file);
+  await start("FRESH");
+  const fresh = await call("status");
+  assert.equal(fresh.port, 19799);
+  assert.equal(fresh.hasApiKey, false);
+  assert.equal(fresh.aiModel, "");
+  assert.equal(fresh.aiEndpoint, "");
+  assert.equal(fresh.aiTimeoutMs, 30000);
+  assert.ok(fresh.running || fresh.error);
+  const generated = (await call("pair", {})).token;
+  assert.ok(typeof generated === "string" && generated.length >= 32);
+  assert.ok(existsSync(settingsFile) && !readFileSync(settingsFile).includes(generated));
+  assert.ok(!JSON.stringify(fresh).includes(generated));
+  const setup = await call("settings", { port: freePort, aiEndpoint: "", aiModel: "", aiTimeoutMs: 30000 });
+  assert.ok(setup.running);
+  assert.equal((await call("pair", {})).token === generated, true);
+  await quit();
+  await start("READY");
+  assert.equal((await call("pair", {})).token === generated, true);
+  assert.equal((await call("status")).port, freePort);
+  await quit();
+  console.log("PASS first launch without .env, encrypted pairing retained across port change and relaunch");
   console.log("PASS desktop package: UI assets, one-time launch, isolation, port conflict, DPAPI, legacy import, mock model, stdio, shutdown");
 } finally {
   clearTimeout(timer);

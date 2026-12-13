@@ -101,7 +101,7 @@ export async function withFixture(run, root = packageRoot) {
     finally { clearTimeout(timeout); }
   }
   try {
-    const grant = await start({ importing: true });
+    await start({ importing: true });
     return await run({ data, file, original, port, env, exe, root, start, stop, grant, ticket, authorize, api, bridge });
   } finally {
     try { await stop(); }
