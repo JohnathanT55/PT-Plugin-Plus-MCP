@@ -2,7 +2,7 @@ import { build } from "esbuild";
 import { parse, compileScript } from "@vue/compiler-sfc";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 
 const root = resolve(import.meta.dirname, "..");
@@ -10,6 +10,17 @@ process.chdir(root);
 const pkg = JSON.parse(readFileSync("package.json", "utf8"));
 const out = join(root, "dist", "windows-x64");
 if (process.platform !== "win32" || process.arch !== "x64") throw Error("Use Windows x64 and an official Node.js x64 distribution.");
+// Windows may allow deletion of earlier assets before rm reaches a locked
+// executable. Probe all packaged executables first, without truncating them.
+for (const file of ["PTPP-MCP.exe", "runtime/node.exe", "app/protect.exe"]) {
+  try {
+    closeSync(openSync(join(out, file), "r+"));
+  } catch (error) {
+    if (error.code !== "ENOENT")
+      throw new Error("Desktop output in use or read-only (" + file +
+        "). Exit the tray and its stdio clients before rebuilding. Output was not removed.");
+  }
+}
 const win = { stdio: "inherit", windowsHide: true };
 const vswhere = join(process.env["ProgramFiles(x86)"], "Microsoft Visual Studio/Installer/vswhere.exe");
 const vc = execFileSync(vswhere, ["-products", "*", "-latest", "-requires",
