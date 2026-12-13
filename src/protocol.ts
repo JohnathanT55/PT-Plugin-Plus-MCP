@@ -1,6 +1,7 @@
 import { z } from "zod";
 
-export const PTPP_MCP_PROTOCOL_VERSION = 1;
+import { PTPP_MCP_PROTOCOL_VERSION } from "./handshake.js";
+export * from "./handshake.js";
 
 /** A capability is an explicit, schema-described bridge operation. */
 export const capabilityKindSchema = z.enum(["query", "action"]);
@@ -90,22 +91,6 @@ export interface AiAssistResponse {
   pendingConfirmations?: Array<Record<string, unknown>>;
 }
 
-export interface BridgeHandshakeRequest {
-  protocol: typeof PTPP_MCP_PROTOCOL_VERSION;
-  extensionId: string;
-  extensionVersion: string;
-  browser: string;
-  requestedCapabilities: string[];
-}
-
-export interface BridgeHandshakeResponse {
-  ok: true;
-  protocol: typeof PTPP_MCP_PROTOCOL_VERSION;
-  serverVersion: string;
-  status: "ready" | "degraded";
-  capabilities: string[];
-}
-
 export interface BridgeStatus {
   enabled: boolean;
   connected: boolean;
@@ -115,14 +100,6 @@ export interface BridgeStatus {
   capabilities: string[];
   lastError?: string;
 }
-
-export const bridgeHandshakeResponse: BridgeHandshakeResponse = {
-  ok: true,
-  protocol: PTPP_MCP_PROTOCOL_VERSION,
-  serverVersion: "1.0.0",
-  status: "ready",
-  capabilities: ["assistant.chat", "assistant.test", "capability.sessions"],
-};
 
 export function clampAiHistory(history: AiAssistRequest["history"]): NonNullable<AiAssistRequest["history"]> {
   return (history ?? [])

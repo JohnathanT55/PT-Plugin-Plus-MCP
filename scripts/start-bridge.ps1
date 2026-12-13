@@ -5,15 +5,22 @@ $logDir = Join-Path $repo "logs"
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 $stdout = Join-Path $logDir "bridge.out.log"
 $stderr = Join-Path $logDir "bridge.err.log"
-$args = @(
+$nodeArgs = @(
   "--env-file-if-exists=.env",
-  (Join-Path $repo "node_modules/tsx/dist/cli.mjs"),
-  (Join-Path $repo "src/main.ts")
+  "--import", "tsx", "src/main.ts"
 )
-$existing = Get-NetTCPConnection -LocalPort ([int]($env:PTPP_MCP_BRIDGE_PORT ?? "19799")) -State Listen -ErrorAction SilentlyContinue
-if ($existing) {
-  Write-Host "PTPP MCP bridge already listens on port $($env:PTPP_MCP_BRIDGE_PORT ?? '19799')."
-  exit 0
+Push-Location -LiteralPath $repo
+try {
+  $port = & $node --env-file-if-exists=.env -p 'Number(process.env.PTPP_MCP_BRIDGE_PORT || 19799)'
+  if ($LASTEXITCODE -ne 0 -or $port -notmatch '^[0-9]+$' -or [int]$port -lt 1 -or [int]$port -gt 65535) {
+    throw "Invalid PTPP MCP bridge port."
+  }
+} finally {
+  Pop-Location
 }
-Start-Process -FilePath $node -ArgumentList $args -WorkingDirectory $repo -WindowStyle Hidden -RedirectStandardOutput $stdout -RedirectStandardError $stderr | Out-Null
-Write-Host "PTPP MCP bridge started in the background. Logs: $stderr"
+if (Get-NetTCPConnection -LocalPort ([int]$port) -State Listen -ErrorAction SilentlyContinue) {
+  throw "Port $port is already in use. Check the running service before starting another bridge."
+}
+$proc = Start-Process -FilePath $node -ArgumentList $nodeArgs -WorkingDirectory $repo -WindowStyle Hidden -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
+if ($proc.WaitForExit(1200)) { throw "Bridge exited during startup. Check $stderr" }
+Write-Host "PTPP MCP bridge started on port $port (PID $($proc.Id)). Logs: $stderr"

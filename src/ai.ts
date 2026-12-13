@@ -4,7 +4,8 @@ import {
   type AiAssistRequest,
   type AiAssistResponse,
 } from "./protocol.js";
-import { protectToolResult, type AiTools } from "./assistantTools.js";
+import type { AiTools } from "./assistantTools.js";
+import { protectToolResult } from "./protectToolResult.js";
 
 const CHAT_COMPLETIONS_SUFFIX = "/chat/completions";
 const MAX_RESPONSE_BYTES = 1_000_000;
@@ -21,6 +22,7 @@ export interface AiRuntimeConfig {
   model: string;
   apiKey: string;
   timeoutMs: number;
+  signal?: AbortSignal;
 }
 
 export function normalizeEndpoint(input: string): string {
@@ -179,12 +181,36 @@ export function mergeContinuation(previous: string, next: string): string {
   return `${previous}\n${next}`;
 }
 
+/** Enforce the byte limit during download, including responses without Content-Length. */
+async function readProviderResponse(response: Response): Promise<string> {
+  if (!response.body) return "";
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let size = 0;
+  let text = "";
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) return text + decoder.decode();
+      size += value.byteLength;
+      if (size > MAX_RESPONSE_BYTES) {
+        await reader.cancel().catch(() => undefined);
+        throw new Error("AI 响应过大，已拒绝显示");
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 export async function requestAiAssistant(input: AiAssistRequest, config: AiRuntimeConfig, tools?: AiTools): Promise<AiAssistResponse> {
   const request = sanitizeAiRequest(input);
   const endpoint = normalizeEndpoint(config.endpoint);
   const model = config.model.trim();
   if (!model) throw new Error("请先配置 MCP AI 模型名称");
   const controller = new AbortController();
+  const signal = config.signal ? AbortSignal.any([controller.signal, config.signal]) : controller.signal;
   const timeout = setTimeout(() => controller.abort(), Math.min(60_000, Math.max(1_000, Math.round(config.timeoutMs))));
   try {
     const messages: ChatMessage[] = [
@@ -222,7 +248,7 @@ export async function requestAiAssistant(input: AiAssistRequest, config: AiRunti
       const response = await fetch(endpoint, {
       method: "POST",
       credentials: "omit",
-      signal: controller.signal,
+      signal,
       headers: { Accept: "application/json", "Content-Type": "application/json", ...(config.apiKey ? { Authorization: `Bearer ${config.apiKey}` } : {}) },
       body: JSON.stringify({
         model,
@@ -233,8 +259,7 @@ export async function requestAiAssistant(input: AiAssistRequest, config: AiRunti
         stream: false,
       }),
     });
-    const responseText = await response.text();
-    if (new TextEncoder().encode(responseText).byteLength > MAX_RESPONSE_BYTES) throw new Error("AI 响应过大，已拒绝显示");
+    const responseText = await readProviderResponse(response);
     if (!response.ok && offerTools && round === 0 && (response.status === 400 || response.status === 422)) {
       toolsEnabled = false;
       let fallback: unknown;
@@ -294,7 +319,7 @@ export async function requestAiAssistant(input: AiAssistRequest, config: AiRunti
         try { result = await tools!.execute(call.function.name, JSON.parse(call.function.arguments)); }
         catch { result = { ok: false, error: { code: "invalid_tool_call", message: "Tool arguments or capability execution failed" } }; }
       }
-      if (controller.signal.aborted) throw new DOMException("Timed out", "AbortError");
+      signal.throwIfAborted();
       const content = boundedToolContent(result, Math.max(512, Math.min(64 * 1024, 128 * 1024 - toolBytes)));
       toolBytes += Buffer.byteLength(content, "utf8");
       messages.push({ role: "tool", tool_call_id: call.id, content });
@@ -303,6 +328,7 @@ export async function requestAiAssistant(input: AiAssistRequest, config: AiRunti
     }
     throw new Error("AI 响应未在限定轮数内完成");
   } catch (error) {
+    if (config.signal?.aborted) throw new Error("MCP AI 请求已取消");
     if (error instanceof DOMException && error.name === "AbortError") throw new Error("MCP AI 请求超时");
     if (error instanceof Error && /^(MCP AI|AI 服务|AI 响应|请输入|请先配置)/.test(error.message)) throw error;
     throw new Error("MCP AI 请求失败，请检查 MCP 服务和模型配置");

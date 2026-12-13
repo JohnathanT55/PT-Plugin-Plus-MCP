@@ -1,23 +1,9 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { randomBytes } from "node:crypto";
 import type { AddressInfo } from "node:net";
-import { requestAiAssistant } from "./ai.js";
-import type { SessionSummary } from "./mcp.js";
-import { createAssistantTools } from "./assistantTools.js";
-import {
-  aiAssistRequestSchema,
-  bridgeHandshakeResponse,
-  PTPP_MCP_PROTOCOL_VERSION,
-  sanitizeAiRequest,
-  sessionOpenRequestSchema,
-  toolCallRequestSchema,
-  toolCallResponseSchema,
-  type BridgeHandshakeRequest,
-  type CapabilityDescriptor,
-  type SessionOpenRequest,
-  type ToolCallRequest,
-  type ToolCallResponse,
-} from "./protocol.js";
+import { bridgeHandshakeResponse, PTPP_MCP_PROTOCOL_VERSION, type BridgeHandshakeRequest } from "./handshake.js";
+import type { CapabilityDescriptor, SessionOpenRequest, ToolCallRequest, ToolCallResponse } from "./protocol.js";
+import { selectSession, type SessionSummary } from "./session.js";
 
 export interface BridgeConfig {
   host?: string;
@@ -48,12 +34,14 @@ const TOOL_CALL_TIMEOUT_MS = 45_000;
 interface Session {
   id: string;
   openedAt: number;
+  lastSeenAt: number;
   expiresAt: number;
+  schemas: typeof import("./protocol.js");
+  lifetime: AbortController;
   metadata: Omit<SessionOpenRequest, "capabilities">;
   capabilities: Map<string, CapabilityDescriptor>;
   queue: ToolCallRequest[];
   pollWaiter?: (request: ToolCallRequest | null) => void;
-  pollTimer?: ReturnType<typeof setTimeout>;
   pending: Map<
     string,
     { resolve: (response: ToolCallResponse) => void; timer: ReturnType<typeof setTimeout>; maxResultBytes: number }
@@ -73,13 +61,13 @@ async function readBody(request: IncomingMessage): Promise<unknown> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of request) {
-    const buffer = Buffer.from(chunk as Uint8Array);
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
     size += buffer.length;
     if (size > MAX_BODY_BYTES) throw new Error("MCP bridge request is too large");
     chunks.push(buffer);
   }
   if (!chunks.length) return {};
-  return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  return JSON.parse((chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, size)).toString("utf8"));
 }
 
 function authorized(request: IncomingMessage, token: string): boolean {
@@ -105,10 +93,11 @@ function parseSessionPath(requestUrl: string | undefined): { sessionId: string; 
   return { sessionId: decodeURIComponent(match[1]), action: match[2] as "poll" | "request" | "response" | "close" };
 }
 
-function closeSession(session: Session): void {
-  if (session.pollTimer) clearTimeout(session.pollTimer);
+function disposeSession(session: Session): void {
+  session.lifetime.abort();
   session.pollWaiter?.(null);
-  session.pollWaiter = undefined;
+  session.queue.length = 0;
+  session.capabilities.clear();
   for (const [requestId, pending] of session.pending) {
     clearTimeout(pending.timer);
     pending.resolve({
@@ -122,26 +111,28 @@ function closeSession(session: Session): void {
 
 function deliverQueuedRequest(session: Session): void {
   if (!session.pollWaiter || session.queue.length === 0) return;
-  const waiter = session.pollWaiter;
-  session.pollWaiter = undefined;
-  if (session.pollTimer) clearTimeout(session.pollTimer);
-  session.pollTimer = undefined;
-  waiter(session.queue.shift() ?? null);
+  session.pollWaiter(session.queue.shift() ?? null);
 }
 
-function pollSession(session: Session, timeoutMs: number): Promise<ToolCallRequest | null> {
+function pollSession(session: Session, timeoutMs: number, response: ServerResponse): Promise<ToolCallRequest | null> {
+  if (response.destroyed || session.lifetime.signal.aborted) return Promise.resolve(null);
   deliverQueuedRequest(session);
   const queued = session.queue.shift();
   if (queued) return Promise.resolve(queued);
   if (session.pollWaiter) return Promise.resolve(null);
   const bounded = Math.min(MAX_POLL_MS, Math.max(0, Math.round(timeoutMs)));
   return new Promise((resolve) => {
-    session.pollWaiter = resolve;
-    session.pollTimer = setTimeout(() => {
+    // Unpark immediately on disconnect, even if a fresh poll is already on its way.
+    const disconnect = () => finish(null);
+    const finish = (value: ToolCallRequest | null) => {
+      clearTimeout(timer);
+      response.off("close", disconnect);
       session.pollWaiter = undefined;
-      session.pollTimer = undefined;
-      resolve(null);
-    }, bounded);
+      resolve(value);
+    };
+    const timer = setTimeout(disconnect, bounded);
+    session.pollWaiter = finish;
+    response.once("close", disconnect);
   });
 }
 
@@ -155,7 +146,20 @@ export async function startBridge(config: BridgeConfig = {}): Promise<RunningBri
   const aiApiKey = config.aiApiKey ?? process.env.PTPP_MCP_AI_API_KEY ?? "";
   const aiTimeoutMs = config.aiTimeoutMs ?? Number(process.env.PTPP_MCP_AI_TIMEOUT_MS ?? 30_000);
   const sessions = new Map<string, Session>();
+  const lifetime = new AbortController();
+  let assistantTools: typeof import("./assistantTools.js") | undefined;
   let closing: Promise<void> | undefined;
+
+  const closeSession = (session: Session) => {
+    sessions.delete(session.id);
+    assistantTools?.releaseSessionWorkflows(session.id);
+    disposeSession(session);
+  };
+
+  const touch = (session: Session) => {
+    session.lastSeenAt = Date.now();
+    session.expiresAt = session.lastSeenAt + SESSION_TTL_MS;
+  };
 
   // An existing connection can finish sending a request after server.close().
   const rejectDuringShutdown = (response: ServerResponse) => {
@@ -167,19 +171,14 @@ export async function startBridge(config: BridgeConfig = {}): Promise<RunningBri
 
   const removeExpiredSessions = () => {
     const now = Date.now();
-    for (const [id, session] of sessions) {
-      if (session.expiresAt <= now) {
-        closeSession(session);
-        sessions.delete(id);
-      }
-    }
+    for (const session of sessions.values()) if (session.expiresAt <= now) closeSession(session);
   };
 
   const enqueueToolRequest = (sessionId: string, input: Omit<ToolCallRequest, "requestId"> & { requestId?: string }) => {
     removeExpiredSessions();
     const session = sessions.get(sessionId);
     if (!session) throw new Error("MCP session not found or expired");
-    const request = toolCallRequestSchema.parse({ ...input, requestId: input.requestId ?? createId() });
+    const request = session.schemas.toolCallRequestSchema.parse({ ...input, requestId: input.requestId ?? createId() });
     const descriptor = session.capabilities.get(request.capability);
     if (!descriptor) throw new Error(`Capability is not registered: ${request.capability}`);
     // Confirmation is owned by PTPP.  The first request intentionally reaches
@@ -214,6 +213,7 @@ export async function startBridge(config: BridgeConfig = {}): Promise<RunningBri
       extensionVersion: session.metadata.extensionVersion,
       browser: session.metadata.browser,
       openedAt: session.openedAt,
+      lastSeenAt: session.lastSeenAt,
       expiresAt: session.expiresAt,
       capabilities: [...session.capabilities.values()],
     }));
@@ -232,34 +232,38 @@ export async function startBridge(config: BridgeConfig = {}): Promise<RunningBri
         return sendJson(response, 200, bridgeHandshakeResponse);
       }
       if (request.url === "/v1/session/open" && request.method === "POST") {
-        removeExpiredSessions();
-        if (sessions.size >= 16) return sendJson(response, 429, { ok: false, error: "Too many PTPP sessions; close unused sessions first" });
-        const body = sessionOpenRequestSchema.parse(await readBody(request));
+        const raw = await readBody(request);
+        // Keep the SDK off the HTTP path. Load the original Zod validators only
+        // when required, and reuse them for synchronous enqueue validation.
+        const schemas = await import("./protocol.js");
         if (rejectDuringShutdown(response)) return;
+        const body = schemas.sessionOpenRequestSchema.parse(raw);
+        removeExpiredSessions();
         // A reloaded extension opens a new session while its previous one may
         // still be alive until TTL. With an instance id, replace that profile's
         // previous session regardless of version, so rebuilds at the same
         // version do not leave duplicates; other profiles have their own id.
         // Without one (older PTPP), replace only an older version of the same
         // extension/browser pair.
-        for (const [existingId, existing] of sessions) {
+        for (const existing of sessions.values()) {
           const sameExtension = existing.metadata.extensionId === body.extensionId && existing.metadata.browser === body.browser;
           // A session without an id comes from an older build; the version rule
           // still applies to it so the first upgrade does not leave it behind.
           const replaces = existing.metadata.instanceId
             ? sameExtension && existing.metadata.instanceId === body.instanceId
             : sameExtension && existing.metadata.extensionVersion !== body.extensionVersion;
-          if (replaces) {
-            closeSession(existing);
-            sessions.delete(existingId);
-          }
+          if (replaces) closeSession(existing);
         }
+        if (sessions.size >= 16) return sendJson(response, 429, { ok: false, error: "Too many PTPP sessions; close unused sessions first" });
         const id = createId();
         const now = Date.now();
         const session: Session = {
           id,
           openedAt: now,
+          lastSeenAt: now,
           expiresAt: now + SESSION_TTL_MS,
+          schemas,
+          lifetime: new AbortController(),
           metadata: {
             protocol: body.protocol,
             extensionId: body.extensionId,
@@ -281,13 +285,32 @@ export async function startBridge(config: BridgeConfig = {}): Promise<RunningBri
         });
       }
       if (request.url === "/v1/assistant" && request.method === "POST") {
-        const body = aiAssistRequestSchema.parse(await readBody(request));
+        const raw = await readBody(request);
+        const { aiAssistRequestSchema } = await import("./protocol.js");
+        const body = aiAssistRequestSchema.parse(raw);
         if (rejectDuringShutdown(response)) return;
-        const tools = listSessions().length || body.sessionId
-          ? await createAssistantTools({ listSessions, enqueueToolRequest }, body, body.sessionId)
-          : undefined;
-        const result = await requestAiAssistant(sanitizeAiRequest(body), { endpoint: aiEndpoint, model: aiModel, apiKey: aiApiKey, timeoutMs: aiTimeoutMs }, tools);
-        return sendJson(response, 200, { ok: true, ...result });
+        const bridge = { listSessions, enqueueToolRequest };
+        removeExpiredSessions();
+        const useTools = body.mode !== "test" && body.mode !== "search-draft" && (sessions.size > 0 || !!body.sessionId);
+        const selected = useTools ? await selectSession(bridge, body.sessionId) : undefined;
+        const session = selected ? sessions.get(selected.sessionId) : undefined;
+        if (selected && !session) throw new Error("Requested PTPP session is disconnected or expired; list sessions again");
+        const client = new AbortController();
+        const signal = AbortSignal.any([client.signal, (session?.lifetime ?? lifetime).signal]);
+        const disconnect = () => client.abort();
+        response.once("close", disconnect);
+        try {
+          const { requestAiAssistant } = await import("./ai.js");
+          if (selected) assistantTools ??= await import("./assistantTools.js");
+          if (rejectDuringShutdown(response) || response.destroyed) return;
+          signal.throwIfAborted();
+          const tools = selected ? assistantTools!.createSessionTools(bridge, body, selected) : undefined;
+          // requestAiAssistant sanitizes the validated body before assembling any messages.
+          const result = await requestAiAssistant(body, { endpoint: aiEndpoint, model: aiModel, apiKey: aiApiKey, timeoutMs: aiTimeoutMs, signal }, tools);
+          return sendJson(response, 200, { ok: true, ...result });
+        } finally {
+          response.off("close", disconnect);
+        }
       }
       const sessionPath = parseSessionPath(request.url);
       if (sessionPath) {
@@ -297,23 +320,29 @@ export async function startBridge(config: BridgeConfig = {}): Promise<RunningBri
         if (sessionPath.action === "poll" && request.method === "POST") {
           const body = (await readBody(request)) as { timeoutMs?: unknown };
           if (rejectDuringShutdown(response)) return;
+          if (session.lifetime.signal.aborted) return sendJson(response, 404, { ok: false, error: "MCP session not found or expired" });
+          touch(session);
           const timeoutMs = Number(body?.timeoutMs);
-          const toolRequest = await pollSession(session, Number.isFinite(timeoutMs) ? timeoutMs : MAX_POLL_MS);
+          const toolRequest = await pollSession(session, Number.isFinite(timeoutMs) ? timeoutMs : MAX_POLL_MS, response);
+          if (response.destroyed) return;
           if (closing) response.shouldKeepAlive = false;
-          session.expiresAt = Date.now() + SESSION_TTL_MS;
           return sendJson(response, 200, { ok: true, request: toolRequest });
         }
         if (sessionPath.action === "request" && request.method === "POST") {
-          const body = toolCallRequestSchema.parse({ requestId: createId(), ...await readBody(request) as object });
+          const body = session.schemas.toolCallRequestSchema.parse({ requestId: createId(), ...await readBody(request) as object });
           const result = await enqueueToolRequest(session.id, body);
           return sendJson(response, result.ok ? 200 : 409, result);
         }
         if (sessionPath.action === "response" && request.method === "POST") {
-          const result = toolCallResponseSchema.parse(await readBody(request));
+          const result = session.schemas.toolCallResponseSchema.parse(await readBody(request));
           const pending = session.pending.get(result.requestId);
           if (!pending) return sendJson(response, 404, { ok: false, error: "Tool request not found or already timed out" });
           clearTimeout(pending.timer);
           session.pending.delete(result.requestId);
+          // Even an early reply must not leave an orphaned request in the queue.
+          const queued = session.queue.findIndex((item) => item.requestId === result.requestId);
+          if (queued !== -1) session.queue.splice(queued, 1);
+          touch(session);
           if (result.ok && jsonByteLength(result.result) > pending.maxResultBytes) {
             pending.resolve({
               requestId: result.requestId,
@@ -323,17 +352,16 @@ export async function startBridge(config: BridgeConfig = {}): Promise<RunningBri
             return sendJson(response, 413, { ok: false, error: "Capability result exceeded its declared size limit" });
           }
           pending.resolve(result);
-          session.expiresAt = Date.now() + SESSION_TTL_MS;
           return sendJson(response, 200, { ok: true });
         }
         if (sessionPath.action === "close" && request.method === "POST") {
           closeSession(session);
-          sessions.delete(session.id);
           return sendJson(response, 200, { ok: true });
         }
       }
       return sendJson(response, 404, { ok: false, error: "MCP bridge route not found" });
     } catch (error) {
+      if (response.destroyed) return;
       return sendJson(response, 400, { ok: false, error: error instanceof Error ? error.message : "MCP bridge request failed" });
     }
   });
@@ -343,6 +371,12 @@ export async function startBridge(config: BridgeConfig = {}): Promise<RunningBri
     server.listen(port, host, () => resolve());
   });
   const actualPort = typeof server.address() === "object" && server.address() ? (server.address() as AddressInfo).port : port;
+  // Bound retention even if the last extension or assistant disappears silently.
+  const sweep = setInterval(() => {
+    removeExpiredSessions();
+    assistantTools?.pruneExpiredWorkflows();
+  }, 60_000);
+  sweep.unref();
   return {
     host,
     port: actualPort,
@@ -362,8 +396,9 @@ export async function startBridge(config: BridgeConfig = {}): Promise<RunningBri
         const deadline = setTimeout(() => server.closeAllConnections(), SHUTDOWN_GRACE_MS);
         deadline.unref();
       });
+      clearInterval(sweep);
+      lifetime.abort();
       for (const session of sessions.values()) closeSession(session);
-      sessions.clear();
       return closing;
     },
   };

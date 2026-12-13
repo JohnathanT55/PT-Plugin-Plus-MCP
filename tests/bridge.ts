@@ -1,7 +1,23 @@
 import assert from "node:assert/strict";
+import { channel } from "node:diagnostics_channel";
 import { once } from "node:events";
-import { request } from "node:http";
-import { startBridge } from "../src/bridge.js";
+import { request, type ServerResponse } from "node:http";
+import * as nodeModule from "node:module";
+
+// Synchronous module hooks are available in Node 22.15+. Older 22.x versions
+// still run the protocol and lifecycle tests below.
+const loaded = new Set<string>();
+const hooks = nodeModule.registerHooks?.({
+  load(url, context, next) {
+    loaded.add(url);
+    return next(url, context);
+  },
+});
+const { startBridge } = await import("../src/bridge.js");
+
+function checkLazyImports(excluded: RegExp) {
+  if (hooks) assert.deepEqual([...loaded].filter((url) => excluded.test(url)), [], "unused bridge dependencies loaded eagerly");
+}
 
 const bridge = await startBridge({ port: 0, token: "test-token", aiEndpoint: "https://example.test/v1", aiModel: "test" });
 try {
@@ -16,6 +32,7 @@ try {
   });
   assert.equal(handshake.status, 200);
   assert.equal((await handshake.json()).ok, true);
+  checkLazyImports(/@modelcontextprotocol|\/zod\/|\/src\/(?:ai|assistantTools|mcp|protocol)\.[jt]s$/);
 
   const open = await fetch(`http://${bridge.host}:${bridge.port}/v1/session/open`, {
     method: "POST",
@@ -54,6 +71,8 @@ try {
   assert.equal(open.status, 200);
   const openPayload = (await open.json()) as { sessionId: string; capabilities: Array<{ id: string }> };
   assert.equal(openPayload.capabilities[0]?.id, "site.user_summary");
+  const firstSeen = bridge.listSessions()[0];
+  assert.equal(firstSeen.lastSeenAt, firstSeen.openedAt);
 
   const queuedRequest = fetch(`http://${bridge.host}:${bridge.port}/v1/session/${openPayload.sessionId}/request`, {
     method: "POST",
@@ -155,6 +174,57 @@ try {
     body: JSON.stringify({ requestId: "request-unknown1", capability: "site.passwords", input: {} }),
   });
   assert.equal(unknownCapability.status, 400);
+  checkLazyImports(/@modelcontextprotocol|\/src\/(?:ai|assistantTools|mcp)\.[jt]s$/);
+  const active = bridge.listSessions()[0];
+  assert(active.lastSeenAt! >= active.openedAt);
+  assert.equal(active.expiresAt - active.lastSeenAt!, 10 * 60_000);
+
+  // A response can arrive before a poll reads an item. Do not replay it later.
+  const base = `http://${bridge.host}:${bridge.port}/v1/session/${openPayload.sessionId}`;
+  const post = async (action: string, payload: unknown) => fetch(base + "/" + action, {
+    method: "POST", headers: { Authorization: "Bearer test-token" }, body: JSON.stringify(payload),
+  });
+  const queued = bridge.enqueueToolRequest(openPayload.sessionId, {
+    requestId: "early-response", capability: "site.user_summary", input: {},
+  });
+  assert.equal((await post("response", { requestId: "early-response", ok: true })).status, 200);
+  assert.equal((await queued).ok, true);
+  assert.equal((await (await post("poll", { timeoutMs: 1 })).json()).request, null);
+
+  // When one poll is parked a concurrent poll is answered immediately.
+  // Disconnect both clients, then ensure no abandoned waiter consumes the next request.
+  const disconnect = new AbortController();
+  const closed: Array<Promise<unknown>> = [];
+  const requests = channel("http.server.request.start");
+  const watchPoll = (message: unknown) => {
+    const { response } = message as { response: ServerResponse };
+    closed.push(once(response, "close"));
+  };
+  requests.subscribe(watchPoll);
+  const parked = [1, 2].map(async () => {
+    try {
+      const response = await fetch(base + "/poll", {
+        method: "POST", headers: { Authorization: "Bearer test-token" },
+        body: JSON.stringify({ timeoutMs: 30_000 }), signal: disconnect.signal,
+      });
+      assert.equal((await response.json()).request, null);
+    } catch (error) {
+      if (!(error instanceof Error && error.name === "AbortError")) throw error;
+    }
+  });
+  try {
+    await Promise.race(parked);
+  } finally {
+    disconnect.abort();
+    requests.unsubscribe(watchPoll);
+  }
+  await Promise.all(parked);
+  assert.equal(closed.length, 2);
+  await Promise.all(closed);
+  const awaitingReplacement = bridge.enqueueToolRequest(openPayload.sessionId, {
+    requestId: "profile-reload", capability: "site.user_summary", input: {},
+  });
+  assert.equal((await (await post("poll", { timeoutMs: 100 })).json()).request.requestId, "profile-reload");
 
   const replacementOpen = await fetch(`http://${bridge.host}:${bridge.port}/v1/session/open`, {
     method: "POST",
@@ -168,6 +238,7 @@ try {
     }),
   });
   assert.equal(replacementOpen.status, 200);
+  assert.equal((await awaitingReplacement).error?.code, "session_closed", "replacing a session releases pending requests immediately");
   const replacementPayload = (await replacementOpen.json()) as { sessionId: string };
   const listed = await (await fetch(`http://${bridge.host}:${bridge.port}/v1/sessions`, { headers: { Authorization: "Bearer test-token" } })).json() as { sessions: Array<{ sessionId: string; extensionVersion: string }> };
   assert.deepEqual(listed.sessions.map((item) => item.sessionId), [replacementPayload.sessionId], "a newer extension build replaces the stale same-browser session");
@@ -210,6 +281,33 @@ try {
     body: JSON.stringify({ protocol: 1, extensionId: "test-extension", extensionVersion: "2.2.0", browser: "chrome", instanceId: "short", capabilities: [] }),
   });
   assert.equal(badInstance.status, 400, "malformed instance ids are rejected");
+
+  // Stub the upstream only. The local HTTP requests still run through the real bridge.
+  const localFetch = globalThis.fetch;
+  let notifyAiStart!: () => void;
+  const aiStart = new Promise<void>((resolve) => { notifyAiStart = resolve; });
+  const failSlow = once(AbortSignal.timeout(3_000), "abort").then(() => { throw new Error("session close did not cancel AI"); });
+  globalThis.fetch = async (url, options) => {
+    assert.equal(String(url), "https://example.test/v1/chat/completions");
+    const signal = options!.signal!;
+    notifyAiStart();
+    return new Promise<Response>((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+  };
+  try {
+    const auth = { Authorization: "Bearer test-token" };
+    const assistant = localFetch(`http://${bridge.host}:${bridge.port}/v1/assistant`, {
+      method: "POST", headers: auth, body: JSON.stringify({ mode: "assist", sessionId: edgeA, prompt: "test" }),
+    });
+    await Promise.race([aiStart, failSlow]);
+    checkLazyImports(/@modelcontextprotocol|\/src\/mcp\.[jt]s$/);
+    const closeEdge = await localFetch(`http://${bridge.host}:${bridge.port}/v1/session/${edgeA}/close`, { method: "POST", headers: auth });
+    assert.equal(closeEdge.status, 200);
+    const canceled = await Promise.race([assistant, failSlow]);
+    assert.equal(canceled.status, 400);
+    assert.match((await canceled.json()).error, /已取消/);
+  } finally {
+    globalThis.fetch = localFetch;
+  }
 
   // The second poll returns immediately only when the first one is parked.
   // No timing assumption about when the server starts handling either fetch.
@@ -266,6 +364,7 @@ try {
     await restarted.close();
   }
 } finally {
+  hooks?.deregister();
   await bridge.close();
 }
 console.log("MCP bridge tests passed");

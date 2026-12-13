@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mergeContinuation, normalizeEndpoint, requestAiAssistant } from "../src/ai.js";
 import { sanitizeAiRequest } from "../src/protocol.js";
-import { createAssistantTools, protectToolResult, type AiTools } from "../src/assistantTools.js";
+import { createAssistantTools, protectToolResult, pruneExpiredWorkflows, releaseSessionWorkflows, type AiTools } from "../src/assistantTools.js";
 
 assert.equal(normalizeEndpoint("https://example.test"), "https://example.test/v1/chat/completions");
 assert.equal(normalizeEndpoint("https://example.test/v1/"), "https://example.test/v1/chat/completions");
@@ -23,6 +23,26 @@ const originalFetch = globalThis.fetch;
 globalThis.fetch = async () => new Response(JSON.stringify({ choices: [{ message: { content: "建议" } }], model: "local" }), { status: 200 });
 const response = await requestAiAssistant({ mode: "test" }, { endpoint: "https://example.test/v1", model: "model", apiKey: "secret", timeoutMs: 1_000 });
 assert.equal(response.text, "建议");
+
+const chunked = new TextEncoder().encode(JSON.stringify({ choices: [{ message: { content: "中文" } }] }));
+globalThis.fetch = async () => new Response(new ReadableStream({
+  start(controller) {
+    for (const byte of chunked) controller.enqueue(Uint8Array.of(byte));
+    controller.close();
+  },
+}));
+const model = { endpoint: "https://example.test/v1", model: "model", apiKey: "", timeoutMs: 1_000 };
+assert.equal((await requestAiAssistant({ mode: "test" }, model)).text, "中文", "decode multi-byte text split across chunks");
+let sourceCanceled = false;
+globalThis.fetch = async () => new Response(new ReadableStream({
+  start(controller) {
+    controller.enqueue(new Uint8Array(1_000_000));
+    controller.enqueue(Uint8Array.of(1));
+  },
+  cancel() { sourceCanceled = true; },
+}));
+await assert.rejects(requestAiAssistant({ mode: "test" }, model), /响应过大/);
+assert(sourceCanceled, "stop reading an oversized provider response without waiting for EOF");
 
 let calls = 0;
 let capturedMessages: unknown;
@@ -284,6 +304,22 @@ const otherConversation = await createAssistantTools(s4Bridge, { mode: "assist",
 assert(otherConversation);
 await otherConversation.execute("ptpp__search__status", {});
 assert.deepEqual(s4Calls.at(-1).input, {}, "one conversation cannot inherit another conversation's latest job");
+
+const canPause = async () => {
+  const tools = await createAssistantTools(s4Bridge, { mode: "assist", conversationId: s4ConversationId, prompt: "请暂停当前搜索任务" });
+  return tools?.tools.some((item) => item.function.name === "ptpp__search__pause");
+};
+releaseSessionWorkflows("s4");
+assert.equal(await canPause(), true, "closing another session with a similar ID preserves the active workflow");
+for (let i = 0; i < 65; i++) await createAssistantTools(s4Bridge, { mode: "assist" });
+assert.equal(await canPause(), true, "unscoped assistant requests never evict resumable workflows");
+releaseSessionWorkflows("s4-session");
+assert.equal(await canPause(), false, "closing a session immediately releases its search state");
+const freshSearch = await createAssistantTools(s4Bridge, { mode: "assist", conversationId: s4ConversationId, prompt: "请搜索 K-On" });
+await freshSearch!.execute("ptpp__search__start", { keyword: "K-On" });
+assert.equal(await canPause(), true);
+pruneExpiredWorkflows(Date.now() + 31 * 60_000);
+assert.equal(await canPause(), false, "idle workflows expire even if the associated session is still present");
 
 globalThis.fetch = originalFetch;
 

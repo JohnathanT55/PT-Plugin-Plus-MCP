@@ -1,5 +1,7 @@
 import type { AiAssistRequest, CapabilityDescriptor } from "./protocol.js";
-import { selectSession, type CapabilityBridge } from "./mcp.js";
+import { selectSession, type CapabilityBridge, type SessionSummary } from "./session.js";
+import { protectToolResult } from "./protectToolResult.js";
+export { protectToolResult } from "./protectToolResult.js";
 
 const READ_CAPABILITIES = new Set([
   "ptpp.page_context",
@@ -14,10 +16,21 @@ const WORKFLOW_TTL_MS = 30 * 60_000;
 const MAX_WORKFLOWS = 64;
 type WorkflowState = { jobId?: string; candidateRefs: Array<{ candidateRef: string; title: string; year?: string }>; pendingCandidateQuery?: string; searchResults: Array<{ resultRef: string; title: string; site?: string; size?: number }>; startedAt: number; expiresAt: number; presented?: boolean; presentAttempted?: boolean; presentStatus?: "opened" | "staged"; statusRead?: boolean; resultsRead?: boolean; searchInput?: unknown; pendingSearchChoice?: boolean };
 const workflows = new Map<string, WorkflowState>();
+
+export function releaseSessionWorkflows(sessionId: string): void {
+  for (const key of workflows.keys()) if (key.startsWith(sessionId + ":")) workflows.delete(key);
+}
+
+export function pruneExpiredWorkflows(now = Date.now()): void {
+  for (const [key, value] of workflows) if (value.expiresAt <= now) workflows.delete(key);
+}
+
 function workflowFor(sessionId: string, conversationId?: string): WorkflowState {
   const now = Date.now();
-  for (const [key, value] of workflows) if (value.expiresAt <= now) workflows.delete(key);
-  const key = `${sessionId}:${conversationId ?? `request-${crypto.randomUUID()}`}`;
+  // An unscoped request cannot be resumed. Keep its state on the request only.
+  if (!conversationId) return { candidateRefs: [], searchResults: [], startedAt: now, expiresAt: now + WORKFLOW_TTL_MS };
+  pruneExpiredWorkflows(now);
+  const key = `${sessionId}:${conversationId}`;
   let state = workflows.get(key);
   if (!state) {
     state = { candidateRefs: [], searchResults: [], startedAt: now, expiresAt: now + WORKFLOW_TTL_MS };
@@ -58,23 +71,13 @@ function presentationSuppressed(request: AiAssistRequest): boolean {
   return /(?:不要|无需|别|不用).{0,8}(?:展示|打开|跳转|显示)|\b(?:do not|don't|without)\s+(?:show|open|display)/i.test(request.prompt ?? "");
 }
 
-const secretKey = /^(?:cookie|cookies|passkey|password|passwd|token|secret|authorization|api[_-]?key|username|userName|userId|email|address|url|baseUrl|host|hostname|headers|trueUploaded|trueDownloaded|sessionId|conversationId|presentationId|jobId|candidateRef|resultRef|resultRefs|missingRefs|requestId|confirmationId|executionCapability|executionInput)$/i;
-
-// Millisecond timestamps are converted so the model reports dates, not raw epoch numbers.
-const epochKey = /^(?:expiresAt|expectedAt|createdAt|updatedAt|joinedAt|startedAt|finishedAt|completedAt|lastAttemptAt|lastSuccessAt|nextRunAt)$/;
-
-/** Preserve business fields, including all requirements/unmet values. */
-export function protectToolResult(value: unknown, depth = 0): unknown {
-  if (depth > 16) return undefined;
-  if (typeof value === "string") return value.replace(/https?:\/\/[^\s<>"']+/gi, "[link omitted]").replace(/\b(?:sk-[A-Za-z0-9_-]{16,}|(?:Bearer\s+)[A-Za-z0-9._-]{8,})/gi, "[credential omitted]");
-  if (Array.isArray(value)) return value.map((item) => protectToolResult(item, depth + 1));
-  if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).filter(([key]) => !secretKey.test(key)).map(([key, item]) => [key, epochKey.test(key) && typeof item === "number" && item > 1e12 && item < 1e14 ? new Date(item).toISOString() : protectToolResult(item, depth + 1)]));
-  return value;
-}
-
 export async function createAssistantTools(bridge: CapabilityBridge, request: AiAssistRequest, sessionId?: string): Promise<AiTools | undefined> {
   if (request.mode === "test" || request.mode === "search-draft") return undefined;
-  const session = await selectSession(bridge, sessionId);
+  return createSessionTools(bridge, request, await selectSession(bridge, sessionId));
+}
+
+/** The HTTP bridge has already selected a session to bind the request lifetime. */
+export function createSessionTools(bridge: CapabilityBridge, request: AiAssistRequest, session: SessionSummary): AiTools | undefined {
   const workflow = workflowFor(session.sessionId, request.conversationId);
   const stopSearchIntent = /(?:不要|无需|别|不用|先不).{0,8}(?:搜索|搜|查找)|\b(?:do not|don't|without)\s+search/i.test(request.prompt ?? "");
   const exactCandidateChoices = workflow.candidateRefs.filter((candidate) => candidate.title.length >= 3 && (request.prompt ?? "").toLocaleLowerCase().includes(candidate.title.toLocaleLowerCase()));

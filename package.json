@@ -9,7 +9,10 @@
     "node": ">=22"
   },
   "scripts": {
-    "start": "node --env-file-if-exists=.env ./node_modules/tsx/dist/cli.mjs src/main.ts",
+    "build:desktop": "node scripts/build-desktop.mjs",
+    "package:desktop": "node scripts/build-desktop.mjs --zip",
+    "test:desktop": "node tests/desktop.mjs",
+    "start": "node --env-file-if-exists=.env --import tsx src/main.ts",
     "start:detached": "powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/start-bridge.ps1",
     "typecheck": "tsc --noEmit",
     "test": "tsx tests/ai.ts && tsx tests/bridge.ts && tsx tests/mcp.ts && node tests/live-regression.mjs && node tests/live-regression-runner.mjs",
@@ -21,8 +24,12 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@mdi/js": "^7.4.47",
     "@types/node": "^26.6.5",
+    "@vue/compiler-sfc": "^3.5.47",
+    "esbuild": "^0.28.2",
     "tsx": "^4.23.15",
-    "typescript": "^7.0.2"
+    "typescript": "^7.0.2",
+    "vue": "^3.5.47"
   }
 }
