@@ -24,6 +24,7 @@ import {
   classifyConnectionResult,
   classifyDownloaderStatus,
   classifyBackupInventory,
+  classifyRemoteInventory,
   classifyPageContext,
   safeCode,
 } from "./live-regression-assertions.mjs";
@@ -93,8 +94,10 @@ const headers = {
   "Content-Type": "application/json",
 };
 const results = [];
-let backupRemoteAttempted = 0;
-let backupRemotePassed = 0;
+const remoteByService = {
+  downloader: { attempted: 0, passed: 0 },
+  backup: { attempted: 0, passed: 0 },
+};
 
 async function http(path, body) {
   const controller = new AbortController();
@@ -151,16 +154,16 @@ async function check(label, operation, { skipCodes = [] } = {}) {
   }
 }
 
-async function remoteBackupQuery(label, capability, input = {}, options) {
+async function remoteQuery(service, label, capability, input = {}, options) {
   if (skipRemote) {
     record(label, "SKIP", "remote_omitted");
     return undefined;
   }
-  if (has(capability)) backupRemoteAttempted += 1;
+  if (has(capability)) remoteByService[service].attempted += 1;
   const value = await query(label, capability, input, options);
   const outcome = results.at(-1);
   if (outcome?.label === label && outcome.state === "PASS")
-    backupRemotePassed += 1;
+    remoteByService[service].passed += 1;
   return value;
 }
 
@@ -242,6 +245,10 @@ async function query(label, capability, input = {}, options) {
         if (outcome.state !== "pass")
           throw Object.assign(new Error(outcome.code), { code: outcome.code });
       }
+      if (options?.inventory && classifyRemoteInventory(result).state !== "pass")
+        throw Object.assign(new Error("invalid_shape"), { code: "invalid_shape" });
+      if (options?.preview && (!Array.isArray(result.files) || !Array.isArray(result.candidateFileKeys)))
+        throw Object.assign(new Error("invalid_shape"), { code: "invalid_shape" });
       return result;
     },
     options,
@@ -290,25 +297,20 @@ const downloaderIds = isObject(downloaders) && Array.isArray(downloaders.items)
   : [];
 for (const [index, downloaderId] of downloaderIds.entries()) {
   const suffix = `:${index}`;
-  if (skipRemote) {
-    record(`downloader_status${suffix}`, "SKIP", "remote_omitted");
-    record(`downloader_connection_test${suffix}`, "SKIP", "remote_omitted");
-  } else {
-    await query(
-      `downloader_status${suffix}`,
-      "ptpp.downloaders.status",
-      { downloaderId },
-      { statusShape: true },
-    );
-    if (has("ptpp.downloader_configs.test"))
-      await query(
-        `downloader_connection_test${suffix}`,
-        "ptpp.downloader_configs.test",
-        { downloaderId },
-        { expectedStatus: "ok" },
-      );
-    else record(`downloader_connection_test${suffix}`, "SKIP", "capability_unregistered");
-  }
+  await remoteQuery(
+    "downloader",
+    `downloader_status${suffix}`,
+    "ptpp.downloaders.status",
+    { downloaderId },
+    { statusShape: true },
+  );
+  await remoteQuery(
+    "downloader",
+    `downloader_connection_test${suffix}`,
+    "ptpp.downloader_configs.test",
+    { downloaderId },
+    { expectedStatus: "ok" },
+  );
   await query(
     `downloader_config_form${suffix}`,
     "ptpp.downloader_configs.form",
@@ -367,15 +369,16 @@ if (backupServerId) {
     offset: 0,
     limit: 25,
   });
-  await remoteBackupQuery("backup_files", "ptpp.backups.files", {
+  await remoteQuery("backup", "backup_files", "ptpp.backups.files", {
     backupServerId,
     offset: 0,
     limit: 25,
-  });
-  await remoteBackupQuery("backup_cleanup_preview", "ptpp.backups.cleanup_preview", {
+  }, { inventory: true });
+  await remoteQuery("backup", "backup_cleanup_preview", "ptpp.backups.cleanup_preview", {
     backupServerId,
-  });
-  await remoteBackupQuery(
+  }, { preview: true });
+  await remoteQuery(
+    "backup",
     "backup_connection_test",
     "ptpp.backup_servers.test",
     { backupServerId },
@@ -394,6 +397,9 @@ for (const group of settingsGroups)
 await query("search_plans", "ptpp.search.plans", {});
 await query("settings_get", "ptpp.settings.get", {});
 
+// Count logical capability checks, not the number of HTTP messages they use.
+const remoteChecksAttempted = remoteByService.downloader.attempted + remoteByService.backup.attempted;
+const remoteChecksPassed = remoteByService.downloader.passed + remoteByService.backup.passed;
 const summary = {
   protocol: health.body.protocol,
   sessionIndex,
@@ -401,10 +407,11 @@ const summary = {
   pass: results.filter((item) => item.state === "PASS").length,
   fail: results.filter((item) => item.state === "FAIL").length,
   skip: results.filter((item) => item.state === "SKIP").length,
-  actualRemoteChecks: backupRemoteAttempted,
-  remoteChecksAttempted: backupRemoteAttempted,
-  remoteChecksPassed: backupRemotePassed,
-  remoteChecks: backupRemoteAttempted > 0 && backupRemotePassed === backupRemoteAttempted,
+  actualRemoteChecks: remoteChecksAttempted,
+  remoteChecksAttempted,
+  remoteChecksPassed,
+  remoteChecks: remoteChecksAttempted > 0 && remoteChecksPassed === remoteChecksAttempted,
+  remoteByService,
 };
 console.log(JSON.stringify(summary));
 if (reportPath) {
