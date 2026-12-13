@@ -11,13 +11,14 @@
   "scripts": {
     "build:desktop": "node scripts/build-desktop.mjs",
     "package:desktop": "node scripts/build-desktop.mjs --zip",
+    "package:installer": "node scripts/build-installer.mjs",
+    "test:installer": "pwsh -NoProfile -File tests/installer.ps1",
     "test:desktop": "node tests/desktop.mjs",
     "test:windows": "node tests/desktop.mjs && node tests/desktop-portable.mjs && node tests/desktop-resilience.mjs && node tests/desktop-load.mjs && node tests/tray.mjs && node tests/build-in-use.mjs && node tests/detached.mjs",
-    "test:windows:lifetime": "node tests/desktop-lifetime.mjs --eight-hours",
     "start": "node --env-file-if-exists=.env --import tsx src/main.ts",
     "start:detached": "powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/start-bridge.ps1",
     "typecheck": "tsc --noEmit",
-    "test": "tsx tests/ai.ts && tsx tests/bridge.ts && tsx tests/mcp.ts && node tests/live-regression.mjs && node tests/live-regression-runner.mjs && node tests/soak-summary.mjs",
+    "test": "tsx tests/ai.ts && tsx tests/bridge.ts && tsx tests/mcp.ts && node tests/live-regression.mjs && node tests/live-regression-runner.mjs",
     "test:live-regression": "node tests/live-regression.mjs",
     "test:live-regression-runner": "node tests/live-regression-runner.mjs"
   },

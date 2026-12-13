@@ -7,7 +7,6 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
-import { setTimeout as wait } from "node:timers/promises";
 
 export const packageRoot = resolve(import.meta.dirname, "../dist/windows-x64");
 
@@ -109,8 +108,4 @@ export async function withFixture(run, root = packageRoot) {
       rmSync(data, { recursive: true, force: true, maxRetries: 5 });
     }
   }
-}
-
-export async function waitUntil(deadline) {
-  while (deadline > Date.now()) await wait(Math.min(30_000, deadline - Date.now()));
 }

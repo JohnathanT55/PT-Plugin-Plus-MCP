@@ -1,43 +1,19 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { withFixture } from "./desktop-fixture.mjs";
+import { digest, extractDesktop, version } from "../scripts/desktop-package.mjs";
 
-const version = JSON.parse(readFileSync(new URL("../package.json", import.meta.url))).version;
-const name = "PT-Plugin-Plus-MCP-v" + version + "-windows-x64.zip";
-const zip = resolve(process.argv[2] || join(import.meta.dirname, "../dist", name));
-const digest = path => createHash("sha256").update(readFileSync(path)).digest("hex");
-const sum = digest(zip);
-assert.equal(readFileSync(zip + ".sha256", "utf8").trim(), sum + "  " + name);
 const temp = mkdtempSync(join(tmpdir(), "ptpp 离线验收 "));
 const root = join(temp, "发行包 x64");
-const allowed = new Set(["LICENSE.txt", "THIRD-PARTY.txt", "PTPP-MCP.exe", "README.md",
-  "runtime/node.exe", "runtime/LICENSE.txt", "web/app.css", "web/app.js", "web/favicon.ico",
-  "web/index.html", "app/desktop.js", "app/main.js", "app/connect.js", "app/package.json", "app/protect.exe"]);
-const list = path => readdirSync(path, { recursive: true }).filter(file => statSync(join(path, file)).isFile())
-  .map(file => file.replaceAll("\\", "/")).sort();
 try {
-  const ps = join(process.env.SystemRoot, "System32/WindowsPowerShell/v1.0/powershell.exe");
-  execFileSync(ps, ["-NoProfile", "-NonInteractive", "-Command", [
-    "$ErrorActionPreference='Stop'",
-    "Add-Type -AssemblyName System.IO.Compression.FileSystem",
-    "[IO.Compression.ZipFile]::ExtractToDirectory($env:PTPP_TEST_PACKAGE,$env:PTPP_TEST_ROOT)",
-  ].join("\n")], { windowsHide: true, env: { ...process.env, PTPP_TEST_PACKAGE: zip, PTPP_TEST_ROOT: root } });
-  const entries = list(root);
-  for (const file of entries) {
-    if (!allowed.delete(file)) assert.match(file, /^app\/(ai|assistantTools|chunk|mcp|protocol|stdio)-[A-Z0-9]+\.js$/);
-    assert.ok(statSync(join(root, file)).size > 0);
-  }
-  assert.equal(allowed.size, 0);
+  const { entries, sum, list } = extractDesktop(root, process.argv[2]);
   const inventory = () => list(root).map(file => digest(join(root, file)));
   const hashes = inventory();
-  assert.equal(JSON.parse(readFileSync(join(root, "app/package.json"))).version, version);
-  assert.match(readFileSync(join(root, "THIRD-PARTY.txt"), "utf8"), /@modelcontextprotocol\/sdk@/);
   const node = join(root, "runtime/node.exe");
   assert.equal(execFileSync(node, ["-p", "process.platform + '/' + process.arch"], {
     windowsHide: true, cwd: root, encoding: "utf8", env: { SystemRoot: process.env.SystemRoot },

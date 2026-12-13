@@ -17,9 +17,12 @@ PTPP 本身仍然是浏览器扩展。MCP 服务不读取浏览器配置文件�
 
 ## Windows 桌面版
 
-适配 PTPP 2.2.0、Windows x64。完整解压 Windows ZIP，保留 `app`、`runtime` 和 `web` 目录。已包含 Node.js，无需另装开发环境。
+适配 PTPP 2.2.0、Windows x64。在 [GitHub Releases](https://github.com/JohnathanT55/PT-Plugin-Plus-MCP/releases) 选择一种方式。两种包都包含 Node.js，无需另装开发环境。下载后可用 PowerShell 的 `Get-FileHash` 与同名 `.sha256` 核对。
 
-**已有命令行配对时，请在第一次打开桌面版前导入。** 先停止自己启动的旧服务，在解压目录运行以下命令，将示例路径替换为旧配置文件。
+- **EXE 安装版**。运行 `-setup.exe`，默认安装到当前用户的 `%LOCALAPPDATA%\Programs\PTPP-MCP`。从开始菜单打开 PTPP-MCP，可选创建桌面快捷方式。
+- **ZIP 绿色版**。完整解压到独立目录，保留 `app`、`runtime` 和 `web`。双击 `PTPP-MCP.exe`。
+
+**已有命令行配对时，请在第一次打开桌面版前导入。** 先停止自己启动的旧服务，安装向导结束时保持「运行」未勾选。在安装或解压目录运行以下命令，将示例路径替换为旧配置文件。
 
 ```powershell
 .\PTPP-MCP.exe --import-env "D:\PT-Plugin-Plus-MCP\.env"
@@ -38,12 +41,13 @@ PTPP 本身仍然是浏览器扩展。MCP 服务不读取浏览器配置文件�
 
 - 关闭网页后桥仍在运行。双击托盘图标重新打开页面，或右键选择启动、停止、重启、退出。停止服务仍可打开管理页。自启默认关闭，可在托盘菜单选择登录 Windows 时启动。服务意外退出会有限重试，端口被占用不会接管已有进程。
 - 管理页使用单独的本机临时端口。打开链接单次有效，60 秒后失效。已打开标签页的管理授权最多保留 8 小时。请从托盘重新进入，勿转发或收藏启动链接。配对令牌仅在主动复制时读出，请注意系统剪贴板历史。
-- 桌面配置由 Windows 当前用户的 DPAPI 加密，位于 `%LOCALAPPDATA%\PTPP-MCP\settings.dat`。升级时退出托盘，再完整解压新版。同一 Windows 用户可沿用配置。移动目录后请重新设置自启及外部客户端路径。卸载时先关闭自启并退出，再移除程序目录。删除独立配置将丢失配对及模型设置。
+- 桌面配置由 Windows 当前用户的 DPAPI 加密，位于 `%LOCALAPPDATA%\PTPP-MCP\settings.dat`。安装版和绿色版共用这份配置。切换版本或目录前，关闭原版的登录自启并退出托盘和使用随包运行时的客户端，之后按新位置更新自启和客户端路径。
+- 升级前先退出托盘和客户端。安装版运行新版安装程序即可覆盖升级，在 Windows「已安装的应用」中卸载。绿色版解压到新目录，移除旧版时只删除原程序目录。卸载保留独立配置，手动删除配置会丢失配对及模型设置。
 - 诊断下载仅含版本、运行状态、内存和浏览器连接摘要。业务日志和确认操作仍在 PTPP 扩展内查看。
 
 ### 接入外部 MCP 客户端
 
-先启动桌面版，再按实际解压位置填写客户端的 stdio 配置。每个客户端单独运行适配器，共用一个本机桥。多连接时先用 `ptpp_sessions` 查询并显式指定 `sessionId`。修改端口后重启对应客户端。
+先启动桌面版，再按实际安装或解压位置填写客户端的 stdio 配置。每个客户端单独运行适配器，共用一个本机桥。多连接时先用 `ptpp_sessions` 查询并显式指定 `sessionId`。修改端口后重启对应客户端。
 
 ```json
 {
@@ -68,7 +72,11 @@ pnpm package:desktop
 pnpm test:desktop
 ```
 
-`dist` 中生成免安装程序目录、ZIP 和 SHA-256。桌面测试使用临时配置和本地模拟模型。源码仓库内的 `docs/WINDOWS_VALIDATION.md` 记录测试方法与边界。
+`dist` 中生成免安装程序目录、ZIP 和 SHA-256。桌面测试使用临时配置和本地模拟模型。
+
+制作安装版时另需 [Inno Setup 7](https://jrsoftware.org/inno-setup/downloads) 和 PowerShell 7。将 `ISCC.exe` 所在目录加入 PATH，或将环境变量 `ISCC` 设为编译器完整路径。运行 `pnpm package:installer` 从校验通过的 ZIP 生成安装 EXE 和对应的 SHA-256。
+
+在没有安装版的 Windows 测试账户中运行 `pnpm test:installer`。该测试会在临时目录执行安装和覆盖修复，验证当前用户的开始菜单与卸载注册，然后卸载。完整结果见 [Windows 发布验收](docs/WINDOWS_STABILITY_v1.0.0.md)。
 
 ## 命令行版（独立运行）
 
@@ -177,7 +185,7 @@ AI 助手可以在 PTPP 已开放的范围内：
 
 ## 版本兼容矩阵与发布
 
-本仓库作为独立 Release 发布（提供源码包/发行压缩包与对应 Git 标签），不捆绑在扩展 ZIP 中。兼容关系如下：
+本仓库独立发布 Windows x64 安装 EXE、绿色 ZIP 和两份 SHA-256 校验文件。兼容关系如下。
 
 | PTPP | PT-Plugin-Plus-MCP | 状态 |
 |---|---|---|
