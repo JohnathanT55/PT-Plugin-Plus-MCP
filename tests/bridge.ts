@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
+import { request } from "node:http";
 import { startBridge } from "../src/bridge.js";
 
 const bridge = await startBridge({ port: 0, token: "test-token", aiEndpoint: "https://example.test/v1", aiModel: "test" });
@@ -208,6 +210,61 @@ try {
     body: JSON.stringify({ protocol: 1, extensionId: "test-extension", extensionVersion: "2.2.0", browser: "chrome", instanceId: "short", capabilities: [] }),
   });
   assert.equal(badInstance.status, 400, "malformed instance ids are rejected");
+
+  // The second poll returns immediately only when the first one is parked.
+  // No timing assumption about when the server starts handling either fetch.
+  const address = "http://" + bridge.host + ":" + bridge.port;
+  const headers = { Authorization: "Bearer test-token", "Content-Type": "application/json" };
+  const pollWhileClosing = async () => {
+    const response = await fetch(address + "/v1/session/" + profileB + "/poll", {
+      method: "POST", headers, body: JSON.stringify({ timeoutMs: 30_000 }),
+    });
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { ok: true, request: null });
+  };
+  const polls = [pollWhileClosing(), pollWhileClosing()];
+  await Promise.race(polls);
+
+  // The old instance already has the headers, but the body arrives during shutdown.
+  const lateOpen = request(address + "/v1/session/open", { method: "POST", headers: { ...headers, Expect: "100-continue" } });
+  const reply = once(lateOpen, "response");
+  lateOpen.flushHeaders();
+  await once(lateOpen, "continue");
+
+  // A second client never completes its body. Its socket must not block restart.
+  const stalled = request(address + "/v1/session/open", { method: "POST", headers: { ...headers, Expect: "100-continue" } });
+  stalled.flushHeaders();
+  await once(stalled, "continue");
+  const disconnected = new Promise<void>((resolve, reject) => {
+    stalled.once("error", (error: NodeJS.ErrnoException) => {
+      if (error.code !== "ECONNRESET") reject(error);
+    });
+    stalled.once("close", resolve);
+  });
+  const closing = bridge.close();
+  lateOpen.end(JSON.stringify({ protocol: 1, extensionId: "test-extension", extensionVersion: "2.2.0", browser: "chrome", capabilities: [] }));
+  const deadline = AbortSignal.timeout(2_000);
+  try {
+    const [[rejected]] = await Promise.race([
+      Promise.all([reply, closing, bridge.close(), disconnected, ...polls]),
+      once(deadline, "abort").then(() => assert.fail("shutdown waited for HTTP keep-alive or long-poll timeout")),
+    ]);
+    rejected.resume();
+    assert.equal(rejected.statusCode, 503, "an old instance must not accept a session during shutdown");
+  } finally {
+    stalled.destroy();
+    lateOpen.destroy();
+  }
+  assert.deepEqual(bridge.listSessions(), []);
+
+  const restarted = await startBridge({ port: bridge.port, token: "restart-token" });
+  try {
+    const result = await fetch(address + "/v1/sessions", { headers: { Authorization: "Bearer restart-token" } });
+    assert.equal(result.status, 200);
+    assert.deepEqual(await result.json(), { ok: true, sessions: [] });
+  } finally {
+    await restarted.close();
+  }
 } finally {
   await bridge.close();
 }

@@ -42,6 +42,7 @@ const MAX_BODY_BYTES = 256 * 1024;
 const MAX_SESSION_QUEUE = 32;
 const SESSION_TTL_MS = 10 * 60_000;
 const MAX_POLL_MS = 30_000;
+const SHUTDOWN_GRACE_MS = 250;
 const TOOL_CALL_TIMEOUT_MS = 45_000;
 
 interface Session {
@@ -154,6 +155,15 @@ export async function startBridge(config: BridgeConfig = {}): Promise<RunningBri
   const aiApiKey = config.aiApiKey ?? process.env.PTPP_MCP_AI_API_KEY ?? "";
   const aiTimeoutMs = config.aiTimeoutMs ?? Number(process.env.PTPP_MCP_AI_TIMEOUT_MS ?? 30_000);
   const sessions = new Map<string, Session>();
+  let closing: Promise<void> | undefined;
+
+  // An existing connection can finish sending a request after server.close().
+  const rejectDuringShutdown = (response: ServerResponse) => {
+    if (!closing) return false;
+    response.shouldKeepAlive = false;
+    sendJson(response, 503, { ok: false, error: "MCP bridge is shutting down" });
+    return true;
+  };
 
   const removeExpiredSessions = () => {
     const now = Date.now();
@@ -210,6 +220,7 @@ export async function startBridge(config: BridgeConfig = {}): Promise<RunningBri
   };
 
   const server = createServer(async (request, response) => {
+    if (rejectDuringShutdown(response)) return;
     if (request.method === "OPTIONS") return sendJson(response, 204, {});
     try {
       if (request.url === "/health" && request.method === "GET") return sendJson(response, 200, { ok: true, protocol: PTPP_MCP_PROTOCOL_VERSION, service: "pt-plugin-plus-mcp" });
@@ -224,6 +235,7 @@ export async function startBridge(config: BridgeConfig = {}): Promise<RunningBri
         removeExpiredSessions();
         if (sessions.size >= 16) return sendJson(response, 429, { ok: false, error: "Too many PTPP sessions; close unused sessions first" });
         const body = sessionOpenRequestSchema.parse(await readBody(request));
+        if (rejectDuringShutdown(response)) return;
         // A reloaded extension opens a new session while its previous one may
         // still be alive until TTL. With an instance id, replace that profile's
         // previous session regardless of version, so rebuilds at the same
@@ -270,6 +282,7 @@ export async function startBridge(config: BridgeConfig = {}): Promise<RunningBri
       }
       if (request.url === "/v1/assistant" && request.method === "POST") {
         const body = aiAssistRequestSchema.parse(await readBody(request));
+        if (rejectDuringShutdown(response)) return;
         const tools = listSessions().length || body.sessionId
           ? await createAssistantTools({ listSessions, enqueueToolRequest }, body, body.sessionId)
           : undefined;
@@ -283,8 +296,10 @@ export async function startBridge(config: BridgeConfig = {}): Promise<RunningBri
         if (!session) return sendJson(response, 404, { ok: false, error: "MCP session not found or expired" });
         if (sessionPath.action === "poll" && request.method === "POST") {
           const body = (await readBody(request)) as { timeoutMs?: unknown };
+          if (rejectDuringShutdown(response)) return;
           const timeoutMs = Number(body?.timeoutMs);
           const toolRequest = await pollSession(session, Number.isFinite(timeoutMs) ? timeoutMs : MAX_POLL_MS);
+          if (closing) response.shouldKeepAlive = false;
           session.expiresAt = Date.now() + SESSION_TTL_MS;
           return sendJson(response, 200, { ok: true, request: toolRequest });
         }
@@ -334,10 +349,22 @@ export async function startBridge(config: BridgeConfig = {}): Promise<RunningBri
     token,
     listSessions,
     enqueueToolRequest,
-    close: async () => {
+    close: () => {
+      if (closing) return closing;
+      closing = new Promise<void>((resolve, reject) => {
+        // Stop accepting connections first. Let parked polls and pending calls
+        // flush their replies, then disconnect clients that never finish sending.
+        server.close((error) => {
+          clearTimeout(deadline);
+          if (error) reject(error);
+          else resolve();
+        });
+        const deadline = setTimeout(() => server.closeAllConnections(), SHUTDOWN_GRACE_MS);
+        deadline.unref();
+      });
       for (const session of sessions.values()) closeSession(session);
       sessions.clear();
-      return await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
+      return closing;
     },
   };
 }
